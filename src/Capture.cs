@@ -12,7 +12,7 @@ internal sealed partial class Window {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr wnd,int msg,IntPtr w,IntPtr l);
     bool Fits(Control a){return a.Left>=0&&a.Top>=0&&a.Right<=a.Parent.ClientSize.Width&&a.Bottom<=a.Parent.ClientSize.Height;}
     void Snapshot(string file){
-        if(!Fits(choose)||!Fits(fetch)||!Fits(send)||!Fits(stop)||!Fits(clear)||!Fits(speed)||!Fits(this.file))throw new InvalidOperationException("layout bounds");
+        if((config.Chosen&&(!Fits(choose)||!Fits(fetch)||!Fits(this.file)))||!Fits(send)||!Fits(stop)||!Fits(clear)||!Fits(speed)||!Fits(save)||!Fits(config))throw new InvalidOperationException("layout bounds");
         using(var image=new Bitmap(Width,Height)){
             DrawToBitmap(image,new Rectangle(0,0,Width,Height));
             var pos=transcript.PointToScreen(Point.Empty);
@@ -37,10 +37,26 @@ internal sealed partial class Window {
     }
     void LayoutTest(){
         try{
+            Snapshot(Path.Combine(Platform.Home,"start.png"));
             SelectModel(Platform.FileName);
+            config.PerformClick();
+            if(!config.Chosen)throw new Exception("settings closed");
+            config.PerformClick();
+            if(config.Chosen)throw new Exception("settings open");
             Snapshot(Path.Combine(Platform.Home,"welcome.png"));
             turns.Add(new Turn{user="案内を一文で。",answer="指定された情報を確認しました。</think>\n土曜日の観察会は、予約済みの方が対象です。"});
+            input.Text="自己紹介して\r\n";
+            if(!send.Enabled)throw new Exception("send not enabled");
             Render();Snapshot(Path.Combine(Platform.Home,"layout.png"));
+            string chat=transcript.Text;
+            SetBench(new BenchReport{phase="測定準備"});
+            if(!back.Visible||showThoughts.Visible||transcript.Text.Contains("土曜日"))throw new InvalidOperationException("test area");
+            back.PerformClick();
+            if(back.Visible||!showThoughts.Visible||transcript.Text!=chat||input.Text!="自己紹介して\r\n")throw new InvalidOperationException("chat or draft changed");
+            if(!input.Enabled||!send.Enabled||config.Chosen)throw new InvalidOperationException("input state");
+            showThoughts.Checked=true;
+            if(!transcript.Text.Contains("指定された情報")||transcript.RejectedDeletes!=0)throw new InvalidOperationException("thought display");
+            showThoughts.Checked=false;
             ClientSize=new Size(930,616);
             Snapshot(Path.Combine(Platform.Home,"small.png"));
             Scale(new SizeF(1.5f,1.5f));

@@ -1,3 +1,5 @@
 * text=auto eol=lf
 src/speed.txt -text
 patch/*.patch -text
+*.ico binary
+*.png binary

@@ -2,7 +2,7 @@
 import os,sys,shutil,subprocess,hashlib,json,zipfile
 from pathlib import Path
 base=Path(__file__).resolve().parents[1];src=base/'src'
-title='DenseChat-0.2.0-rtx5070-win-x64'
+title='DenseChat-0.3.0-rtx5070-win-x64'
 dll='ggml-cuda.dll ggml.dll ggml-cpu-zen4.dll llama-common.dll llama.dll mtmd.dll libomp.dll'.split()
 cu='cudart64_12.dll cublas64_12.dll cublasLt64_12.dll'.split()
 def digest(p):
@@ -11,7 +11,7 @@ def app(work):
  refs=Path(os.environ['ProgramFiles(x86)'])/'Reference Assemblies/Microsoft/Framework/.NETFramework/v4.7.2'
  compiler=Path(os.environ['ProgramFiles'])/'dotnet/sdk'/os.getenv('DENSE_SDK','10.0.401')/'Roslyn/bincore/csc.dll'
  args=['dotnet',str(compiler),'/nologo','/noconfig','/nostdlib+','/langversion:latest','/deterministic+','/platform:x64','/optimize+','/target:winexe','/codepage:65001',
-       '/out:'+str(work/'DenseChat.exe'),'/win32manifest:App.manifest','/resource:speed.txt,speed.txt',
+       '/out:'+str(work/'DenseChat.exe'),'/win32manifest:App.manifest','/win32icon:Terminal.ico','/resource:speed.txt,speed.txt',
        *['/r:'+str(refs/(n+'.dll'))for n in 'mscorlib System System.Core System.Xml System.Security System.Drawing System.Windows.Forms System.Web.Extensions'.split()],
        *[p.name for p in sorted(src.glob('*.cs'))]]
  env=os.environ.copy();env['DOTNET_CLI_TELEMETRY_OPTOUT']='1';env['DOTNET_PROCESSOR_COUNT']='4'
@@ -31,6 +31,8 @@ def package(work,up,stock,cuda,dest,cublas_license):
     s=(up/'vendor'/q).read_text('utf8')
     txt=(s[s.rindex(mark):]if mark else s[:s.index('#ifndef SHEREDOM_SUBPROCESS_H_INCLUDED')])
     p=work/(n+'.txt');p.write_text(txt,'utf8');files['licenses/'+p.name]=p
+ return write_zip(work,dest,files)
+def write_zip(work,dest,files):
  for n,p in files.items():
     assert p.is_file() and p.stat().st_size>10,p
     if p.suffix.lower() not in ['.dll','.exe']:
@@ -52,4 +54,3 @@ def package(work,up,stock,cuda,dest,cublas_license):
 if __name__=='__main__':
  up,stock,cuda,work,dest,cublas_license=[Path(x).resolve()for x in sys.argv[1:]]
  app(work);package(work,up,stock,cuda,dest,cublas_license)
-

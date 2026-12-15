@@ -10,8 +10,8 @@ using System.Threading.Tasks;
 using System.Reflection;
 using Map=System.Collections.Generic.Dictionary<string,object>;
 
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyFileVersion("0.3.0.0")]
 [assembly: AssemblyTitle("Dense Chat")]
 namespace DenseChat {
 internal sealed class TranscriptBox:RichTextBox {
@@ -33,81 +33,30 @@ internal sealed class TranscriptBox:RichTextBox {
 }
 
 internal sealed partial class Window:Form {
-    static readonly Color Ink=Color.FromArgb(24,43,56), Sea=Color.FromArgb(0,111,104), Pale=Color.FromArgb(238,245,243), Mist=Color.FromArgb(245,248,250);
     readonly Session client=new Session();
     readonly string plan;
     protected override bool ShowWithoutActivation{ get{return plan!=null;} }
     string path="",history="";
     bool active,closePending,validCache;
     readonly List<Turn> turns=new List<Turn>();
-    internal class Turn {public string user,answer; public bool canceled,limited,streaming;}
-    readonly Label file=new Label(),status=new Label(),metric=new Label();
+    internal class Turn {public string user,answer,stats; public bool pending,canceled,limited,streaming;}
     readonly TextBox input=new TextBox{Multiline=true,AcceptsReturn=true,ScrollBars=ScrollBars.Vertical,MaxLength=500000,BorderStyle=BorderStyle.None};
     readonly TranscriptBox transcript=new TranscriptBox{MaxLength=Int32.MaxValue,BorderStyle=BorderStyle.None,ReadOnly=true,DetectUrls=false,BackColor=Color.White,HideSelection=false};
     readonly ComboBox context=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=94};
     readonly NumericUpDown output=new NumericUpDown{Minimum=1,Maximum=8192,Value=2048,Width=86,ThousandsSeparator=true};
-    readonly CheckBox showThoughts=new CheckBox{Text="思考も表示",Checked=true,AutoSize=true};
-    readonly Button send=Button("送信",112,true),stop=Button("停止",112),choose=Button("GGUF を選択",146,true),fetch=Button("モデルを取得",142),clear=Button("新しい会話",126),speed=Button("速度確認",114);
-    readonly Font textFont=new Font("Yu Gothic UI",11.5f),labelFont=new Font("Yu Gothic UI",10,FontStyle.Bold),header=new Font("Segoe UI",18,FontStyle.Bold);
     CancellationTokenSource cancel;
-    static Button Button(string name,int width,bool solid=false){
-        var b=new Button{Text=name,Width=width,Height=36,FlatStyle=FlatStyle.Flat,ForeColor=solid?Color.White:Sea,
-            BackColor=solid?Sea:Pale,Margin=new Padding(4,3,4,3),Cursor=Cursors.Hand,UseVisualStyleBackColor=false};
-        b.FlatAppearance.BorderSize=0;return b;
-    }
-    static FlowLayoutPanel Flow(){return new FlowLayoutPanel{Dock=DockStyle.Fill,WrapContents=false,Padding=new Padding(0,2,0,0)};}
-    static Label Caption(string t){return new Label{Text=t,AutoSize=true,Margin=new Padding(6,6,4,0),ForeColor=Ink};}
-    static TableLayoutPanel Grid(params float[] cols){
-        var g=new TableLayoutPanel{Dock=DockStyle.Fill,Margin=Padding.Empty,ColumnCount=cols.Length,RowCount=1};
-        g.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-        foreach(float x in cols)g.ColumnStyles.Add(x<0?new ColumnStyle(SizeType.Percent,-x):new ColumnStyle(SizeType.Absolute,x));
-        return g;
-    }
-    void Build(){
-        SuspendLayout();
-        Text="Dense Chat  0.2.0    ·    Qwen3.8 27B";BackColor=Mist;ForeColor=Ink;Font=new Font("Yu Gothic UI",10f);AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
-        ClientSize=new Size(1010,780);MinimumSize=new Size(940,640);StartPosition=FormStartPosition.CenterScreen;
-        var grid=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=7,Padding=new Padding(22,10,22,12)};
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-        foreach(int v in new[]{59,52,48,-1,47,112,36})grid.RowStyles.Add(v<0?new RowStyle(SizeType.Percent,100):new RowStyle(SizeType.Absolute,v));
-        Controls.Add(grid);
-        var top=Grid(184,-100,262);
-        top.Controls.Add(new Label{Text="Dense Chat",Font=header,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft});
-        top.Controls.Add(new Label{Text="Qwen3.8  27B     /     RTX 5070     ·     ローカル",ForeColor=Sea,Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft});
-        var actions=Flow();actions.Padding=new Padding(0,8,0,0);actions.Controls.AddRange(new Control[]{clear,speed});top.Controls.Add(actions);
-        grid.Controls.Add(top,0,0);
-        var model=Grid(158,158,-100);model.BackColor=Color.White;model.Padding=new Padding(6,4,6,4);
-        file.Dock=DockStyle.Fill;file.TextAlign=ContentAlignment.MiddleLeft;file.AutoEllipsis=true;
-        file.Text="手元の GGUF を選択してください。";
-        choose.Anchor=fetch.Anchor=AnchorStyles.Left;model.Controls.Add(choose);model.Controls.Add(fetch);model.Controls.Add(file);
-        grid.Controls.Add(model,0,1);
-        var settings=Flow();settings.Padding=new Padding(0,7,0,0);
-        context.Items.AddRange(new object[]{"8,192","2,048"});context.SelectedIndex=0;
-        showThoughts.Margin=new Padding(24,5,0,0);
-        settings.Controls.AddRange(new Control[]{Caption("文脈"),context,Caption("思考 ＋ 回答の上限"),output,Caption("トークン"),showThoughts});
-        grid.Controls.Add(settings,0,2);
-        var box=new Panel{BackColor=Color.White,Padding=new Padding(18,14,12,12),Dock=DockStyle.Fill,Margin=Padding.Empty};
-        transcript.Font=textFont;transcript.Dock=DockStyle.Fill;box.Controls.Add(transcript);grid.Controls.Add(box,0,3);
-        metric.TextAlign=ContentAlignment.MiddleLeft;metric.Dock=DockStyle.Fill;metric.ForeColor=Sea;metric.AutoEllipsis=true;
-        metric.Text="Ctrl ＋ Enter で送信　　Enter で改行";grid.Controls.Add(metric,0,4);
-        var bottom=Grid(-100,132);bottom.BackColor=Color.White;bottom.Padding=new Padding(12,9,6,8);
-        input.Dock=DockStyle.Fill;input.Font=textFont;bottom.Controls.Add(input);
-        var buttons=Flow();buttons.FlowDirection=FlowDirection.TopDown;buttons.Controls.AddRange(new Control[]{send,stop});bottom.Controls.Add(buttons);
-        grid.Controls.Add(bottom,0,5);
-        status.Dock=DockStyle.Fill;status.AutoEllipsis=true;status.TextAlign=ContentAlignment.MiddleLeft;
-        status.Text="推論はこの PC 内で実行します。モデルの取得時だけ外部へ接続します。";
-        grid.Controls.Add(status,0,6);
+    void Wire(){
         choose.Click+=(o,e)=>{using(var d=new OpenFileDialog{Filter="GGUF モデル|*.gguf",FileName=Platform.FileName,CheckFileExists=true})if(d.ShowDialog(this)==DialogResult.OK)SelectModel(d.FileName);};
         fetch.Click+=async(o,e)=>await Download();
         clear.Click+=(o,e)=>NewChat();
-        speed.Click+=async(o,e)=>{if(MessageBox.Show(this,"専用の文脈 2,048 で暖機し、333 入力から 192 ID を生成します。\n会話は保持し、次の発言時に履歴を再処理します。","速度確認",MessageBoxButtons.OKCancel)==DialogResult.OK)await Execute("main","",true);};
+        speed.Click+=async(o,e)=>{if(MessageBox.Show(this,"専用の文脈 2,048 で暖機し、333 入力から 192 トークンを生成します。\n会話は保持し、次の発言時に履歴を再処理します。","速度テスト",MessageBoxButtons.OKCancel)==DialogResult.OK)await Execute("main","",true);};
         input.KeyDown+=async(o,e)=>{if(e.Control&&e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;if(send.Enabled)await Execute("chat",input.Text);}};
         send.Click+=async(o,e)=>await Execute("chat",input.Text);
         stop.Click+=(o,e)=>Cancel();
         showThoughts.CheckedChanged+=(o,e)=>Render();
         FormClosing+=(o,e)=>{if(active){e.Cancel=true;closePending=true;Cancel();}};
-        FormClosed+=(o,e)=>{client.Dispose();textFont.Dispose();header.Dispose();labelFont.Dispose();};
-        Render();SetBusy(false);ResumeLayout(true);
+        FormClosed+=(o,e)=>{client.Dispose();clock.Dispose();tips.Dispose();textFont.Dispose();header.Dispose();labelFont.Dispose();smallFont.Dispose();};
+
     }
     public Window(string planFile){
         plan=planFile;if(plan!=null){Opacity=0;ShowInTaskbar=false;client.Audit=true;}
@@ -118,18 +67,23 @@ internal sealed partial class Window:Form {
     int SizeTokens{get{return context.SelectedIndex==0?8192:2048;}}
     void SelectModel(string name){
         if(path!=name)client.Dispose();
-        path=name;validCache=false;file.Text=Path.GetFileName(name);status.Text="最初の送信時に重みを検証します。";SetBusy(false);
+        path=name;validCache=false;file.Text=Path.GetFileName(name);status.Text="最初の送信時にモデルを照合して読み込みます。";
+        status.ForeColor=Ui.Mid;Settings(false);Render();SetBusy(active);
+        if(plan==null&&!active&&Visible)input.Focus();
     }
     void NewChat(){
-        history="";input.Clear();turns.Clear();validCache=false;Render();
-        metric.Text="新しい会話　 ·　 Ctrl ＋ Enter で送信";status.Text="送信する履歴は空です。";if(plan==null)input.Focus();
+        history="";bench=null;Summary();input.Clear();turns.Clear();validCache=false;Render();
+        meter.Reset();save.Enabled=false;status.ForeColor=Ui.Mid;status.Text="送信する履歴は空です。";if(plan==null)input.Focus();
     }
     void SetBusy(bool value){
         active=value;
         choose.Enabled=clear.Enabled=fetch.Enabled=context.Enabled=output.Enabled=!value;
-        send.Enabled=speed.Enabled=!value&&path.Length>0;
-        stop.Enabled=value;
-        input.Enabled=!value;
+        speed.Enabled=!value&&path.Length>0;
+        stop.Enabled=stop.Visible=value;send.Visible=!value;
+        save.Enabled=!value&&meter.CanSave;
+        back.Enabled=!value;
+        input.Enabled=path.Length>0;input.ReadOnly=value;
+        RefreshComposer();
     }
     void Cancel(){
         if(!active||cancel==null)return;
@@ -140,26 +94,46 @@ internal sealed partial class Window:Form {
     }
     void Render(){transcript.WriteDisplay(RenderContent);}
     void RenderContent(){
-        transcript.Text="";
+        transcript.Text=string.Empty;
+        if(bench!=null){RenderBenchmark();return;}
         if(turns.Count==0){
-            Line("この PC で会話を始める\n\n",Sea,header);
-            Line("1    手元の Qwen3.8-27B-Q4_K_M.gguf を選びます。\n       ファイルがない場合のみ「モデルを取得」を使います。\n\n2    下の入力欄に質問を書き、Ctrl ＋ Enter で送信します。\n       初回はファイルを確認し、GPU と RAM に重みを読み込みます。\n\n3    途中で止めても、届いた内容から続けて質問できます。\n       会話はこのウィンドウを閉じるまで保持します。\n\nご使用前に同梱の「利用条件.txt」と README.txt をご確認ください。",Ink,textFont);
+            Line("›  DENSE CHAT    /    LOCAL SESSION\n\n",Sea,labelFont);
+            bool ready=path.Length>0;
+            Line(ready?"何を試してみますか？\n":"ローカルモデルを選択\n",Ink,header);
+            Line(ready?"質問を送ると、ここに応答が流れます。\n":"「GGUF を選択」から手元のモデルを開きます。\n",Ui.Mid,textFont);
+            Line(ready?"「速度テスト」で 333 入力・192 出力の固定条件も測れます。":"ファイルがない場合のみ「モデルを取得」を使います。",Ui.Mid,textFont);
             return;
         }
+        int number=0;
         foreach(var t in turns){
-            Line("あなた\n",Sea,labelFont);Line(t.user+"\n\n",Ink,textFont);
+            Line("›  YOU    /    "+(++number).ToString("00")+"\n",Ui.Violet,labelFont);
+            Line(t.user+(t.user.EndsWith("\n",StringComparison.Ordinal)?"\n":"\n\n"),Ink,textFont);
+            if(t.pending){
+                Line("›  QWEN    /    27B\n",Sea,labelFont);
+                Line("入力を処理しています…",Ui.Mid,textFont);
+                continue;
+            }
             int end=t.answer.IndexOf("</think>",StringComparison.Ordinal);
-            if(showThoughts.Checked){Line("思考\n",Color.SlateGray,labelFont);Line((end<0?t.answer:t.answer.Substring(0,end))+(end<0&&t.streaming?"":"\n"),Color.SlateGray,textFont);}
-            else if(end<0&&!t.canceled&&!t.limited)Line("思考中…\n",Color.SlateGray,labelFont);
-            if(end>=0){Line("回答\n",Sea,labelFont);Line(t.answer.Substring(end+8).TrimStart(),Ink,textFont);}
-            if(t.canceled||t.limited)Line(t.canceled?"\n［停止］":"\n［回答上限］",Color.DarkOrange,labelFont);
+            if(showThoughts.Checked){
+                Line("·  THINKING\n",Ui.Low,labelFont);
+                Line((end<0?t.answer:t.answer.Substring(0,end))+(end<0&&t.streaming?"":"\n"),Ui.Mid,textFont);
+            }
+            if(end>=0){
+                Line("›  QWEN    /    27B",Sea,labelFont);
+                Line((t.stats??"")+"\n",Ui.Mid,smallFont);
+                Line(t.answer.Substring(end+8).TrimStart('\r','\n'),Ink,textFont);
+            }else if(!showThoughts.Checked){
+                Line("›  QWEN    /    27B\n",Sea,labelFont);
+                Line(t.streaming?"思考中…":"思考のみ",Ui.Mid,textFont);
+            }
+            if(t.canceled||t.limited)Line(t.canceled?"\n［停止］":"\n［回答上限］",Ui.Warn,textFont);
             if(!t.streaming)Line("\n\n",Ink,textFont);
         }
         transcript.SelectionStart=transcript.TextLength;transcript.ScrollToCaret();
     }
-    void Progress(string text){Invoke((Action)(()=>{if(!cancel.IsCancellationRequested)status.Text=text;}));}
+    void Progress(string text){Invoke((Action)(()=>{if(!cancel.IsCancellationRequested){status.Text=text;meter.Loading(text);if(bench!=null&&!text.Contains("%"))BenchStatus(text);}}));}
     void Finish(){
-        SetBusy(false);cancel.Dispose();cancel=null;
+        clock.Stop();SetBusy(false);cancel.Dispose();cancel=null;
         if(closePending)BeginInvoke((Action)Close);else if(plan==null)input.Focus();
     }
     async Task Download(){
@@ -189,40 +163,51 @@ internal sealed partial class Window:Form {
             bool thought=!turn.answer.Contains("</think>");
             if(!thought||showThoughts.Checked){
                 // Append only the delivered fragment. Never clear a selection per token.
-                transcript.WriteDisplay(()=>Line(turn.answer.Substring(old),thought?Color.SlateGray:Ink,textFont));
+                transcript.WriteDisplay(()=>Line(turn.answer.Substring(old),thought?Ui.Mid:Ink,textFont));
                 transcript.ScrollToCaret();
             }
         }
-        metric.Text=string.Format("入力 {0:N0}   ·   生成 {1:N0} / {2:N0}   ·   初表示 {3:N2} 秒",sample.input,sample.count,sample.limit,sample.firstMs/1000);
         status.Text=turn.answer.Contains("</think>")?"回答を表示しています…":"思考中…";
         if(stopAfter>0&&sample.count>=stopAfter)stop.PerformClick();
     }
     async Task Execute(string name,string message,bool diagnostic=false,int stopAfter=0,string raw=null) {
-        if(active||(!diagnostic&&raw==null&&string.IsNullOrWhiteSpace(message)))return;
-        var s=new Sample{name=name,startMs=Session.Now,limit=diagnostic?192:(int)output.Value};
+        if(active)return;
+        status.ForeColor=Ui.Mid;tips.SetToolTip(status,null);
+        if(!diagnostic&&raw==null){
+            try{message=Session.NormalizeInput(message);}
+            catch(ArgumentException e){Error(e.Message);return;}
+        }
+        double click=Session.Now;
+        var s=new Sample{name=name,startMs=click,limit=diagnostic?192:(int)output.Value};
         int ctx=diagnostic?2048:SizeTokens;
         cancel=new CancellationTokenSource();var ct=cancel.Token;SetBusy(true);
-        var turn=new Turn{user=message,answer=""};
+        meter.Begin(diagnostic,ctx,s.startMs);clock.Start();
+        var turn=new Turn{user=message,answer="",pending=true};
+        string draft=input.Text;
+        if(!diagnostic){bench=null;Summary();turns.Add(turn);input.Clear();Render();}
+        else SetBench(new BenchReport{phase="測定を準備しています…"});
         status.Text="準備中…";bool started=false;
         try{
             await Task.Run(()=>{
                 client.Ensure(path,ctx,Progress,ct);
                 if(diagnostic){
                     validCache=false;
-                    Progress("速度確認のため暖機中…");
+                    Progress("速度テストのため暖機中…");
                     var w=new Sample{name="warm",prompt="Give three examples of units of time.",startMs=Session.Now,limit=8};
                     client.Generate(w,true,v=>{},ct);
                     if(client.Audit)results.Add(w);
                     Thread.Sleep(1000);ct.ThrowIfCancellationRequested();
-                    s.startMs=Session.Now;s.prompt=SpeedText();Progress("速度確認中　333 入力 → 192 出力");
+                    s.startMs=Session.Now;s.prompt=SpeedText();Progress("速度テスト中　333 入力 → 192 出力");
                 }else{
+                    Progress("入力と履歴を処理しています…");
                     s.prompt=raw??client.Render(history,message);s.reuse=validCache&&history.Length>0;
                 }
                 client.Generate(s,diagnostic,v=>{
                     Invoke((Action)(()=>{
                         if(ct.IsCancellationRequested)return;
-                        if(diagnostic){metric.Text="速度確認　"+v.count+" / 192";return;}
-                        if(!started){started=true;turn.streaming=true;turns.Add(turn);input.Text="";Render();}
+                        meter.Observe(v,false);
+                        if(diagnostic)return;
+                        if(!started){started=true;turn.pending=false;turn.streaming=true;Render();}
                         StreamToView(turn,v,stopAfter);
                     }));
                     ct.ThrowIfCancellationRequested();
@@ -230,13 +215,16 @@ internal sealed partial class Window:Form {
             });
             ct.ThrowIfCancellationRequested();
             if(!diagnostic){
-                if(!started){turns.Add(turn);input.Clear();}
+                turn.pending=false;
+                turn.stats=string.Format("     {0:N2} tok/s   ·   {1:N0} tok   ·   {2:N2} s",s.throughput,s.count,s.endMs/1000);
                 turn.streaming=false;turn.answer=s.text;turn.limited=s.stop!="eos";history=s.prompt+s.text;validCache=true;
                 Render();
             }
-            status.Text=diagnostic?"固定長の診断が完了しました。次の送信時は会話の全履歴を処理します。":
-                (s.stop=="eos"?"回答が完了しました。":"思考・回答の上限に達しました。")+"　入力 "+s.input.ToString("N0")+" ／ 文脈 "+ctx.ToString("N0");
-            metric.Text=(diagnostic?"固定試験　":"")+s.Metric();
+            else BenchDone(s,click);
+            status.Text=diagnostic?"会話の履歴は保持しています。次の送信時に再処理します。":
+                (s.stop=="eos"?"回答が完了しました。":"思考・回答の上限に達しました。")+(s.bodyMs>0?"　本文開始 "+(s.bodyMs/1000).ToString("N2")+" 秒":"")+
+                (s.proposed>0?"　 ·　MTP "+s.accepted+" / "+s.proposed+" 採用":"");
+            meter.Observe(s,true);
         }catch(Exception ex){
             double before=Session.Now;
             if(ct.IsCancellationRequested && started && !closePending && !diagnostic){
@@ -245,13 +233,15 @@ internal sealed partial class Window:Form {
             if(s.erased<=0)await Task.Run(()=>client.Reset());
             s.cancelMs=Session.Now-before;validCache=false;
             if(started){history=s.prompt+turn.answer;turn.streaming=false;turn.canceled=true;Render();}
+            else if(!diagnostic){turns.Remove(turn);input.Text=draft;input.SelectionStart=input.TextLength;Render();}
+            else SetBench(null);
             if(ct.IsCancellationRequested){
                 s.stop="cancel";s.endMs=Session.Now-s.startMs;s.text=turn.answer;
-                status.Text="停止しました。次の送信時は受信済みの履歴から再構築します。";
+                if(started)meter.Stopped(s.endMs);else meter.Reset();
+                status.Text=started?"停止しました。次の送信時は受信済みの履歴から再構築します。":"停止しました。";
             }else{
-                status.Text=ex.Message;
+                meter.Reset();Error(ex.Message);
                 if(client.Audit)throw;
-                MessageBox.Show(this,ex.Message,"処理できませんでした",MessageBoxButtons.OK,MessageBoxIcon.None);
             }
         }finally{if(client.Audit)results.Add(s);Finish();}
     }
@@ -271,13 +261,28 @@ internal sealed partial class Window:Form {
                 if(a.ContainsKey("same"))raw=results[results.Count-1].prompt;
                 await Execute(id,input.Text,id=="main",Session.Int(a,"cancel"),raw);
                 if(a.ContainsKey("snapshot")){
-                    Snapshot(Path.Combine(dest,"app.png"));
+                    string tag=a["snapshot"] as string??"app";
+                    if(!System.Text.RegularExpressions.Regex.IsMatch(tag,@"\A[a-z0-9-]{1,40}\z"))throw new ArgumentException("image name");
+                    Snapshot(Path.Combine(dest,tag+".png"));
+                    if(!meter.CanSave||Math.Abs(meter.Rate-results.Last().throughput)>1e-8)throw new InvalidOperationException("meter");
+                    meter.Export(Path.Combine(dest,tag+"-speed.png"));
+                    if(a.ContainsKey("thoughts")){
+                        showThoughts.Checked=true;Snapshot(Path.Combine(dest,tag+"-thoughts.png"));showThoughts.Checked=false;
+                    }
                 }
                 if(results.Count==0||results.Last().name!=id)throw new InvalidOperationException("No result");
                 if(id!="main"&&history!=results.Last().prompt+results.Last().text)throw new InvalidOperationException("display state");
-                if(results.Last().text.Contains("</think>")&&id!="main"&&!transcript.Text.Contains("回答\n"))throw new InvalidOperationException("body presentation");
+                if(results.Last().text.Contains("</think>")&&id!="main"&&!transcript.Text.Contains("QWEN    /    27B"))throw new InvalidOperationException("body presentation");
                 if(id!="main"&&turns.Last().answer!=results.Last().text)throw new InvalidOperationException("partial state");
+                if(id=="main"){
+                    if(!back.Visible||!transcript.Text.Contains("DECODE")||!transcript.Text.Contains("LATENCY"))
+                        throw new InvalidOperationException("benchmark result");
+                    string prior=history;
+                    back.PerformClick();
+                    if(bench!=null||history!=prior||back.Visible||save.Enabled)throw new InvalidOperationException("chat restore");
+                }
             }
+            report["restored"]=client.RestoredWhitespace;
             report["rejectedDeletes"]=transcript.RejectedDeletes;
             if(transcript.RejectedDeletes!=0||!transcript.ReadOnly)throw new InvalidOperationException("transcript edit state");
             report["ok"]=true;
@@ -301,8 +306,13 @@ internal sealed partial class Window:Form {
             if(new[]{"service.log","actual.json","app.png"}.Any(x=>File.Exists(Path.Combine(dir,x)))){Environment.ExitCode=3;return;}
             Application.Run(new Window(args[1]));return;
         }
-        Application.Run(new Window(null));
+        using(var win=new Window(null)){
+            if(args.Length==2&&args[0]=="--model"){
+                try{win.SelectModel(Platform.Local(args[1]));}
+                catch(Exception e){win.Error(e.Message);}
+            }
+            Application.Run(win);
+        }
     }
 }
 }
-

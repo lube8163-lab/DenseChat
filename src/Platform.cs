@@ -86,7 +86,7 @@ internal static class Platform {
         ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
         var req=(HttpWebRequest)WebRequest.Create(uri);
         req.AllowAutoRedirect=false;req.Proxy=null;
-        req.Timeout=30000;req.ReadWriteTimeout=60000;req.UserAgent="DenseChat/0.2.0";
+        req.Timeout=30000;req.ReadWriteTimeout=60000;req.UserAgent="DenseChat/0.3.0";
         return req;
     }
     public static void Fetch(string path,Action<string> progress,CancellationToken ct){

@@ -1,6 +1,6 @@
 # Dense Chat を Windows x64 で再ビルドする
 
-アプリを使うだけなら [リリース](https://github.com/lube8163-lab/DenseChat/releases/tag/v0.2.0) の ZIP を展開してください。ここでは開発用に、独立した空の作業場所でエンジンとアプリを作り直します。モデルはビルドに使いません。
+アプリを使うだけなら [リリース](https://github.com/lube8163-lab/DenseChat/releases/tag/v0.3.0) の ZIP を展開してください。ここでは開発用に、独立した空の作業場所でエンジンとアプリを作り直します。モデルはビルドに使いません。
 
 ## 入力を固定する
 
@@ -23,8 +23,20 @@ Python の最適化オプションは使用しないでください。検査に 
 
 - [compile.py](build/compile.py) が [差分](patch/dense-b12167.patch) を作業用のコピーに適用し、各ファイルの変換前後を [SHA-256](patch/hashes.json) で照合します。入力のソースは変更しません。MSVC のファイル名埋め込みを避けるため、コピーした一部のヘッダーに相対名の行指示を付けます。
 - `ggml-base.dll` 内のスケジューラは AVX-512 向けにビルドします。b12167 の DLL からインポートライブラリを生成し、server と speculative.cpp を同じ EXE にリンクします。ブラウザー用 UI は使用しません。
-- [package.py](build/package.py) が WinForms アプリを x64 で作成し、固定の速度確認用入力を埋め込みます。許可したファイルをまとめ、`dist` に ZIP と外側の SHA-256、ZIP 内に個別の SHA256SUMS.txt を作ります。
+- [package.py](build/package.py) が WinForms アプリを x64 で作成し、固定の速度テスト用入力を埋め込みます。許可したファイルをまとめ、`dist` に ZIP と外側の SHA-256、ZIP 内に個別の SHA256SUMS.txt を作ります。
 - 新しい場所に展開して `DenseChat.exe` を開き、[利用方法](README.md) に沿って確認してください。`DenseChat.exe --selftest` はモデルなしで取得・保存・入力上限の簡易検査を行い、同じフォルダーの `selftest.txt` に結果を書きます。開発用の `--verify` では検査データがローカルに残るため、私的な会話は使用しないでください。
+
+## 画面だけをビルドする
+
+リポジトリ直下で次の PowerShell コマンドを実行すると、空の作業フォルダーに WinForms アプリを作成して、モデル不要の検査を実行します。検査対象には入力の改行・字下げ、本文が変更された場合の送信拒否、配信間隔と平均速度の計算が含まれます。通常のチャットには前述のエンジンと依存ファイルも必要です。
+
+```powershell
+python -B -c "import pathlib, sys; sys.path.insert(0, 'build'); import package; p = pathlib.Path('../ui-test').resolve(); p.mkdir(); package.app(p)"
+Start-Process -Wait -FilePath ..\ui-test\DenseChat.exe -ArgumentList '--selftest' -WindowStyle Hidden
+Get-Content ..\ui-test\selftest.txt
+```
+
+アイコンは `src/Terminal.ico` を使用します。図形からアイコンを作り直す場合だけ Windows 上の PowerShell 7 で `./build/mark.ps1` を実行してください。
 
 リンカーの時刻や ZIP の更新日時が異なる場合があります。配布した ZIP の照合には Release のチェックサムを使ってください。
 

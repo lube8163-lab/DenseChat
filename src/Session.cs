@@ -199,16 +199,38 @@ internal sealed class Session:IDisposable {
         using(var r=Open(route,body,30000))
         using(var s=new StreamReader(r.GetResponseStream(),Encoding.UTF8))return Json.Deserialize<Map>(s.ReadToEnd());
     }
-    public string Render(string history,string message){
+    public static string NormalizeInput(string message){
+        message=message.Replace("\r\n","\n").Replace('\r','\n');
+        if(string.IsNullOrWhiteSpace(message))throw new ArgumentException("質問を入力してください。");
         if(message.Contains("<|im_start|>")||message.Contains("<|im_end|>")||message.Contains("<|endoftext|>"))
-            throw new Exception("会話の区切り記号はメッセージに含められません。");
+            throw new ArgumentException("会話の区切り記号はメッセージに含められません。");
+        return message;
+    }
+    internal const string UserStart="<|im_start|>user\n", ReplyStart="<|im_end|>\n<|im_start|>assistant\n<think>\n";
+    internal static string RestoreInput(string history,string message,string t){
+        // This pinned GGUF applies |trim to the user slot. Only missing whitespace at
+        // its edges can be restored. Never search the system prompt for a loose match.
+        int i=t.IndexOf(UserStart,StringComparison.Ordinal);
+        int j=i+UserStart.Length,k=t.Length-ReplyStart.Length;
+        if(i<0||j>=k||!t.EndsWith(ReplyStart,StringComparison.Ordinal)||
+           t.IndexOf("<|im_end|>",j,StringComparison.Ordinal)!=k)
+            throw new InvalidDataException("会話の区切りを確認できません。送信を止めました。");
+        string body=t.Substring(j,k-j);
+        if(!string.Equals(body,message,StringComparison.Ordinal)){
+            int pos=message.IndexOf(body,StringComparison.Ordinal);
+            if(pos<0||!string.IsNullOrWhiteSpace(message.Substring(0,pos))||
+                !string.IsNullOrWhiteSpace(message.Substring(pos+body.Length)))
+                throw new InvalidDataException("テンプレートが入力の本文を変更しました。送信を止めました。");
+        }
+        return (history.Length==0?t.Substring(0,i):history+"<|im_end|>\n")+UserStart+message+ReplyStart;
+    }
+    public int RestoredWhitespace;
+    public string Render(string history,string message){
+        message=NormalizeInput(message);
         var t=(string)Call("/apply-template",new{messages=new[]{new {role="user",content=message}},add_generation_prompt=true})["prompt"];
-        if(!t.Contains(message))throw new Exception("テンプレート処理でメッセージが変化したため送信しません。前後の空白を確認してください。");
-        if(!t.EndsWith("<think>\n",StringComparison.Ordinal))throw new Exception("会話テンプレートが想定と異なります。");
-        if(history.Length==0)return t;
-        int i=t.IndexOf("<|im_start|>user\n",StringComparison.Ordinal);
-        if(i<0)throw new Exception("会話テンプレートにユーザー開始記号がありません。");
-        return history+"<|im_end|>\n"+t.Substring(i);
+        var result=RestoreInput(history,message,t);
+        if(Audit&&!t.Contains(message))RestoredWhitespace++;
+        return result;
     }
     public static int Int(Map m,string k){return m.ContainsKey(k)?Convert.ToInt32(m[k]):0;}
     public void Generate(Sample s,bool force,Action<Sample> update,CancellationToken ct) {
@@ -235,7 +257,7 @@ internal sealed class Session:IDisposable {
                 if(!string.IsNullOrEmpty(piece)){
                     s.text+=piece;
                     if(s.firstMs==0)s.firstMs=ms;
-                    
+
                     int pos=s.text.IndexOf("</think>",StringComparison.Ordinal);
                     if(s.bodyMs==0&&pos>=0&&s.text.Substring(pos+8).Trim().Length>0)s.bodyMs=ms;
                     update(s);
