@@ -1,0 +1,50 @@
+{
+ "common/speculative.cpp": [
+  "6bfab079d889cbcf4e16d659913537d3e9b217e02029ee0c72bc6dee961cc5b2",
+  "885978d9ddcb0b98e62f562e720b2cccde924ac1151e123f7d8cdbbbc70bdeb1"
+ ],
+ "ggml/src/attn.inc": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "eb81a58c5b87ed2746e1dfc6086a25abc6f2ae301e26e62c12861041b678ee53"
+ ],
+ "ggml/src/compact_channel.h": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "fff7eb0dbd083740634dd0f00319b2f9fc5fc1df4b613fd2352ffe12fcaadd00"
+ ],
+ "ggml/src/fuse.h": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "0f4a8f2078aa4c76d86f5c630e184401767bbf2888aa068f0e2ffc0350161aea"
+ ],
+ "ggml/src/ggml-backend.cpp": [
+  "7ea26359e7eda6957227d6e4c2a24a96aed622cbbca300b066580f7f3d95df5e",
+  "819e8165bfa1e68459d88e7cacef1c67fbbcf096d0e4304edbb25429a12ec186"
+ ],
+ "ggml/src/hybrid_dma_matvec.h": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "d9d3d9cb4cc80dc9ccb6cc5936c9a72970da5510251a9aebb891c535a87a916a"
+ ],
+ "ggml/src/hybrid_sched_b12167.h": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "1b2c1a5ddab7db1f9e3e9fabcf6f8e49309d278851b5b9c851689ae4ebb4255f"
+ ],
+ "ggml/src/split_attention.h": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "657baf36ea97f1bfa59dcc82d0acb3580a504d64b2145d81cf1ea677216294ac"
+ ],
+ "ggml/src/v4_compact.h": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "3b506343dad3e896a491ebba880671c1f5525bf5b2a813ed556fba132d6e2037"
+ ],
+ "ggml/src/v4_prefetch.h": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "39cfe92787d770e478fe89fd4cde7463d0e9ad8c4fa2a25de3d973f6addeba0b"
+ ],
+ "ggml/src/v4_trace.h": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "b915487c4156d20a0154dca821931d55cc8be31e08842d61dd249b2d5f0429d7"
+ ],
+ "tools/server/server-context.cpp": [
+  "e0e43f22fd2357a1e76ad6b8996b099d62615dd973de33feaa02fa0ee1a2a973",
+  "b3274e2e8718f63d3607ef7fdafdac9f9da9ab3519df9c887cb48b8569fd7d96"
+ ]
+}

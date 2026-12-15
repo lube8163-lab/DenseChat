@@ -1,0 +1,32 @@
+Dense Chat 0.2.0　Windows x64
+使用前にこの文書と各コンポーネントの原文を確認してください。
+
+この公開にはプロジェクト独自の新しいライセンスを設定していません。
+第三者のコード、ライブラリ、モデルにはそれぞれの使用条件が適用されます。
+著作権者の表示や各原文による既存の権利を変更しません。
+
+■ llama.cpp / ggml
+b12167（240d68fcfe0c2a1f298c8e18ca181368b1914259）を使用しています。
+ggml-base.dll と推論サーバーを変更し、CPU と GPU での FFN 分担、複数位置での量子化処理共有、
+MTP の終了処理、ストリームの ID 集計、会話の消去処理を実装しています。
+上流は MIT ライセンスです。ソースの LLAMA-LICENSE.txt と配布版の licenses/llama.cpp.txt を参照してください。
+
+■ 同梱ライブラリ
+LLVM OpenMP、nlohmann/json、cpp-httplib、ハッシュ実装、stb_image、miniaudio、
+subprocess.h の著作権表示と利用条件を ZIP 内の licenses フォルダーに収録しています。
+
+■ NVIDIA
+cudart64_12.dll、cublas64_12.dll、cublasLt64_12.dll は NVIDIA の著作物です。
+licenses/NVIDIA-CUDA.txt と licenses/NVIDIA-cuBLAS.txt の NVIDIA Software License Agreement と CUDA Supplement が適用されます。
+その条件を確認し、同意できる場合に限り、組み込まれたままこのアプリからのみ使用してください。
+SDK 部分を抽出して他のプログラムから利用したり、単体で再配布したりしないでください。
+SDK 部分をオープンソースとして再許諾しません。NVIDIA の権利と表示を維持してください。
+使用、複製、解析、移転、輸出に関する制限を含め、同ライセンスの条件に従ってください。
+This software contains source code provided by NVIDIA Corporation.
+https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html
+
+■ 別途必要なもの
+Windows、.NET Framework、Visual C++ ランタイム、NVIDIA ドライバーには各提供元の条件が適用されます。
+GGUF の重みは含みません。モデルの利用・ダウンロード前に配布元と原モデルの利用条件を確認してください。
+https://huggingface.co/kabe0515/memt-Qwen3.8-27b-nf4-gguf
+

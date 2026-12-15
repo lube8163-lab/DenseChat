@@ -1,0 +1,1929 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1912,7 +1912,7 @@
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if ((dp.n_max > 0 && dp.n_max <= (int) result.size()) || params.n_max <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+diff --git a/ggml/src/attn.inc b/ggml/src/attn.inc
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/attn.inc
+@@ -0,0 +1,44 @@
++// Reuse the same causal inputs and cached K,V storage. No extra projection.
++struct Solo {
++    ggml_tensor out[4], q[4], mask[4], key[4], value[4];
++    ggml_tensor *nodes[4];
++};
++static bool crossed(){return pos>=0 && pos/256!=(pos+batch-1)/256;}
++static int select_width(ggml_tensor *o){
++    if(!body||!fix||o->op!=GGML_OP_FLASH_ATTN_EXT||batch<2||batch>3)return 0;
++    if(o->ne[0]!=256||o->ne[1]!=24||o->ne[2]!=batch||o->ne[3]!=1||
++       !o->src[3]||o->src[4]||o->src[5]||o->src[1]->type!=GGML_TYPE_F16||
++       o->src[2]->type!=GGML_TYPE_F16||o->src[1]->ne[2]!=4)return 0;
++    if(((fix&1)&&batch==3)||((fix&2)&&batch==2))return 1;
++    if(fix&4)return (batch>2||crossed())?2:0;
++    return 0;
++}
++static Solo &setup_slices(ggml_tensor *o,int width,int &nout){
++    auto *m=o->src[3];int nk=(int)o->src[1]->ne[1];
++    GGML_ASSERT(m->ne[0]==nk && o->src[2]->ne[1]==nk && o->src[0]->ne[1]==batch);
++    static Solo slot[4][64];
++    GGML_ASSERT(layer>=0&&layer<64);
++    auto &s=slot[batch][layer];
++    nout=0;
++    for(int first=0;first<batch;){
++        const int n=std::min(std::min(width,batch-first),pos<0?batch:256-((pos+first)%256));
++        const int len=pos<0?nk:std::min(nk,((pos+first+256)/256)*256);
++        int j=nout++;
++        auto slice=[first,n](ggml_tensor &a,int axis){GGML_ASSERT(a.ne[axis]==batch);a.ne[axis]=n;a.data=(char*)a.data+first*a.nb[axis];};
++        s.out[j]=*o;s.q[j]=*o->src[0];s.mask[j]=*m;
++        slice(s.q[j],1);slice(s.out[j],2);slice(s.mask[j],1);
++        s.key[j]=*o->src[1];s.value[j]=*o->src[2];
++        s.key[j].ne[1]=s.value[j].ne[1]=s.mask[j].ne[0]=len;
++        s.out[j].src[0]=s.q+j;s.out[j].src[1]=s.key+j;s.out[j].src[2]=s.value+j;s.out[j].src[3]=s.mask+j;
++        s.nodes[j]=s.out+j;
++        first+=n;
++    }
++    return s;
++}
++static ggml_status single_attention(ggml_backend_t b,ggml_cgraph *g,int i,int width){
++    auto *o=g->nodes[i];int n=0;
++    auto &s=setup_slices(o,width,n);
++    auto part=ggml_graph_view(g,i,i+1);
++    part.n_nodes=n;part.nodes=s.nodes;
++    return ggml_backend_graph_compute_async(b,&part);
++}
+diff --git a/ggml/src/compact_channel.h b/ggml/src/compact_channel.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/compact_channel.h
+@@ -0,0 +1,192 @@
++#pragma once
++
++#include <memory>
++#include <unordered_map>
++#include <vector>
++
++// A private, per-scheduler decode cache. Source weights stay intact for
++// multi-token prefill. The only transformed dimension is the FFN width.
++namespace dense_channel {
++struct branch {
++    ggml_context * ctx = ggml_init({65536, nullptr, true});
++    ggml_backend_buffer_t buf = nullptr;
++    ggml_tensor * x, * gate, * up, * down, * y;
++    ggml_cgraph * graph;
++    ~branch() {
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++    }
++    void build(ggml_backend_t backend, ggml_tensor * g, ggml_tensor * u, ggml_tensor * d,
++               int offset, int width, bool host, int rows) {
++        const int h = int(g->ne[0]);
++        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h, rows);
++        gate = ggml_new_tensor_2d(ctx, g->type, h, width);
++        up = ggml_new_tensor_2d(ctx, u->type, h, width);
++        down = ggml_new_tensor_2d(ctx, d->type, width, h);
++        const bool packed=compact_ffn::find(g)!=nullptr;
++        if (packed) {
++            compact_ffn::bind(gate,g,host);compact_ffn::bind(up,u,host);compact_ffn::bind(down,d,host);
++        } else if (host) {
++            // Prefix rows already reside contiguously in the input tensors.
++            gate->data = g->data; gate->buffer = g->buffer;
++            up->data = u->data; up->buffer = u->buffer;
++        }
++        auto * act = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, gate, x), ggml_mul_mat(ctx, up, x));
++        y = ggml_mul_mat(ctx, down, act);
++        graph = ggml_new_graph_custom(ctx, 32, false);
++        ggml_build_forward_expand(graph, y);
++        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        GGML_ASSERT(buf);
++        if (packed) return;
++        if (!host) {
++            ggml_backend_tensor_set(gate, (char *)g->data + offset*g->nb[1], 0, ggml_nbytes(gate));
++            ggml_backend_tensor_set(up, (char *)u->data + offset*u->nb[1], 0, ggml_nbytes(up));
++        }
++        const size_t begin = ggml_row_size(d->type, offset);
++        const size_t row = down->nb[1];
++        GGML_ASSERT(begin + row <= d->nb[1]);
++        std::vector<char> temporary(host ? 0 : ggml_nbytes(down));
++        char * dst = host ? (char *)down->data : temporary.data();
++        for (int r = 0; r < h; ++r) {
++            std::memcpy(dst + r*row, (char *)d->data + r*d->nb[1] + begin, row);
++        }
++        if (!host) ggml_backend_tensor_set(down, dst, 0, ggml_nbytes(down));
++    }
++};
++
++struct pair {
++    branch cpu, gpu;
++    ggml_backend_buffer_t staging = nullptr;
++    const ggml_tensor * original[3];
++    ~pair() { ggml_backend_buffer_free(staging); }
++};
++#ifdef DENSE_BUILD_DMA
++#include "hybrid_dma_matvec.h"
++struct cache : std::unordered_map<const ggml_tensor *, std::unique_ptr<pair>> { stream_up stream; };
++#else
++using cache = std::unordered_map<const ggml_tensor *, std::unique_ptr<pair>>;
++#endif
++
++// Reconstitute the original GPU matrix for prompt evaluation from its
++// already resident suffix and the host prefix. Both streams must be idle
++// at entry. The default stream is drained before ggml reuses the buffer.
++inline bool restore(cache * state, const ggml_tensor * src, ggml_tensor * dst) {
++    static const bool enabled = std::getenv("DENSE_CHANNEL_RESTORE") != nullptr;
++    if (!state || !enabled || !dense_hybrid::is_weight(src) ||
++            !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
++            !ggml_are_same_shape(src,dst) || src->type != dst->type) return false;
++    using copy2d = int (WINAPI *)(void *,size_t,const void *,size_t,size_t,size_t,int);
++    using wait_stream = int (WINAPI *)(void *);
++    static const HMODULE cuda = GetModuleHandleW(L"cudart64_12.dll");
++    static const auto copy = (copy2d)GetProcAddress(cuda, "cudaMemcpy2D");
++    static const auto finish = (wait_stream)GetProcAddress(cuda, "cudaStreamSynchronize");
++    GGML_ASSERT(cuda && copy && finish);
++    for (auto & item : *state) {
++        auto & p = *item.second;
++        int k = 0;
++        while (k < 3 && src != p.original[k]) ++k;
++        if (k == 3) continue;
++        auto * suffix = k == 0 ? p.gpu.gate : k == 1 ? p.gpu.up : p.gpu.down;
++        const size_t rows = k == 2 ? src->ne[1] : 1;
++        const size_t pitch = ggml_nbytes(src)/rows;
++        const size_t right = ggml_nbytes(suffix)/rows;
++        const size_t left = pitch - right;
++        GGML_ASSERT(suffix->type == src->type && right < pitch && left > 0);
++        GGML_ASSERT(copy(dst->data,pitch,src->data,pitch,left,rows,1) == 0);
++        GGML_ASSERT(copy((char *)dst->data+left,pitch,suffix->data,right,right,rows,3) == 0);
++        GGML_ASSERT(finish(nullptr) == 0);
++        if (std::getenv("DENSE_CHANNEL_VERIFY")) {
++            std::vector<char> actual(ggml_nbytes(src));
++            ggml_backend_tensor_get(dst,actual.data(),0,actual.size());
++            GGML_ASSERT(std::memcmp(actual.data(),src->data,actual.size()) == 0);
++            std::fprintf(stderr,"restored %s checked=%zu host=%zu gpu=%zu\n",
++                         src->name,actual.size(),rows*left,rows*right);
++        }
++        return true;
++    }
++    return false;
++}
++
++inline bool apply(cache *& state, ggml_backend_t cpu, ggml_backend_t gpu,
++                  ggml_cgraph & graph, ggml_tensor * source, unsigned step, int split_id) {
++    static const char * widths = std::getenv("DENSE_CHANNEL_BLOCKS");
++    const bool four=source && dense_v4::split_small() && source->ne[1]>=2 && source->ne[1]<=4 && ggml_nrows(source)==source->ne[1];
++    if (!widths || graph.n_nodes != 4 || !source || !gpu->iface.get_tensor_async ||
++            (!four && ggml_nrows(source) != 1) || !ggml_is_contiguous(source) || source->type != GGML_TYPE_F32) return false;
++    auto * act = graph.nodes[2], * out = graph.nodes[3];
++    if (act->op != GGML_OP_GLU || ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU ||
++            act->op_params[1] != 0 || out->op != GGML_OP_MUL_MAT || out->src[1] != act ||
++            !ggml_are_same_shape(out, source) || !ggml_is_contiguous(out) || out->type != GGML_TYPE_F32) return false;
++    auto * gm = act->src[0], * um = act->src[1];
++    auto four_mat=[source](ggml_tensor * a) {
++        return a && a->op==GGML_OP_MUL_MAT && !a->view_src && a->ne[1]==source->ne[1] && ggml_nrows(a)==source->ne[1] &&
++              a->type==GGML_TYPE_F32 && compact_ffn::find(a->src[0]) && a->src[1] &&
++              a->src[1]->ne[1]==source->ne[1] && ggml_nrows(a->src[1])==source->ne[1] && a->src[1]->type==GGML_TYPE_F32 &&
++              ggml_is_contiguous(a->src[1]);
++    };
++    if (!gm || !um || !(four ? (four_mat(gm) && four_mat(um) && gm->src[1]==um->src[1] &&
++            gm->src[0]!=um->src[0] && ggml_are_same_shape(gm,um) && compact_ffn::find(out->src[0]))
++            : dense_hybrid::independent_pair(gm, um)) ||
++            !((gm == graph.nodes[0] && um == graph.nodes[1]) || (um == graph.nodes[0] && gm == graph.nodes[1]))) return false;
++    auto * g = gm->src[0], * u = um->src[0], * d = out->src[0];
++    int layer = -1;
++    if (std::sscanf(g->name, "blk.%d.", &layer) != 1 || layer < 0 || layer > 4095 ||
++            !std::strstr(g->name, ".ffn_gate.weight") || !std::strstr(u->name, ".ffn_up.weight") ||
++            !std::strstr(d->name, ".ffn_down.weight")) return false;
++    const char * pos = widths;
++    for (int i = 0; i < layer; ++i) {
++        pos = std::strchr(pos, ',');
++        if (!pos) return false;
++        ++pos;
++    }
++    const int width = std::atoi(pos) * 256;
++#ifdef DENSE_BUILD_DMA
++    if (width == 0 && std::getenv("DENSE_STREAM_UP")) {
++        if (!state) state = new cache();
++        return state->stream.run(cpu,gpu,graph,source,gm,um,layer,step,split_id);
++    }
++#endif
++    if (width <= 0) return false;
++    GGML_ASSERT(ggml_are_same_shape(g,u) && g->ne[0] == d->ne[1] && g->ne[1] == d->ne[0] &&
++                width < d->ne[0] && width % ggml_blck_size(d->type) == 0 && ggml_is_contiguous(d));
++    for (auto * w : {g,u,d}) {
++        GGML_ASSERT(dense_hybrid::is_weight(w) && ggml_backend_buffer_is_host(w->buffer) &&
++                    (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K));
++    }
++    if (!state) state = new cache();
++    auto & slot = (*state)[g];
++    const auto bytes = ggml_nbytes(out);
++    const int rows=int(ggml_nrows(source));
++    if(dense_v4::profile())++dense_v4::stats.sliced;
++    if (!slot) {
++        slot.reset(new pair());
++        slot->original[0] = g; slot->original[1] = u; slot->original[2] = d;
++        slot->cpu.build(cpu,g,u,d,0,width,true,rows);
++        slot->gpu.build(gpu,g,u,d,width,int(d->ne[0])-width,false,rows);
++        auto * host = ggml_backend_dev_host_buffer_type(gpu->device);
++        GGML_ASSERT(host);
++        slot->staging = ggml_backend_buft_alloc_buffer(host,bytes);
++        GGML_ASSERT(slot->staging);
++        std::fprintf(stderr,"channel layer=%d cpu_width=%d gpu_alloc=%zu cpu_alloc=%zu staging=%zu\n",
++            layer,width,ggml_backend_buffer_get_size(slot->gpu.buf),ggml_backend_buffer_get_size(slot->cpu.buf),bytes);
++    }
++    auto & p = *slot;
++    GGML_ASSERT(ggml_are_same_shape(p.cpu.x, source) && ggml_are_same_shape(p.cpu.y,out) &&
++                ggml_nbytes(p.gpu.y)==bytes && ggml_backend_buffer_get_size(p.staging)>=bytes);
++    auto * partial = (float *)ggml_backend_buffer_get_base(p.staging);
++    p.gpu.x->data = source->data; p.gpu.x->buffer = source->buffer;
++    std::memcpy(p.cpu.x->data,gm->src[1]->data,bytes);
++    GGML_ASSERT(ggml_backend_graph_compute_async(gpu,p.gpu.graph) == GGML_STATUS_SUCCESS);
++    ggml_backend_tensor_get_async(gpu,p.gpu.y,partial,0,bytes);
++    static const bool serial = std::getenv("DENSE_CHANNEL_SERIAL") != nullptr;
++    if (serial) ggml_backend_synchronize(gpu);
++    {
++        dense_v4::scope t(dense_v4::SPLIT_HOST); dense_hybrid::observation measure(step,split_id,"CPU","compute",0,out->name);
++        GGML_ASSERT(fuse15::execute(cpu,p.cpu.graph,rows) == GGML_STATUS_SUCCESS);
++    }
++    {dense_v4::scope t(dense_v4::SPLIT_JOIN);ggml_backend_synchronize(gpu);}
++    const auto * host = (const float *)p.cpu.y->data;
++    for (size_t i = 0; i < bytes/sizeof(float); ++i) ((float *)out->data)[i] = host[i] + partial[i];
++    return true;
++}
++} // namespace dense_channel
+diff --git a/ggml/src/fuse.h b/ggml/src/fuse.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/fuse.h
+@@ -0,0 +1,230 @@
++#include "ggml-cpu.h"
++#include <immintrin.h>
++#include <atomic>
++namespace fuse15 {
++using Byte=unsigned char;
++using U=uint32_t;
++using Vec=__m512i;
++inline float half4(const Byte* p){uint16_t d;memcpy(&d,p,2);return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d)));}
++static ggml_from_float_t quant;
++static ggml_vec_dot_t ref[GGML_TYPE_COUNT];
++// Pair kernels for Zen4-class AVX512BW + VNNI. No fast-math and no reassociation of float sums.
++// A Q8_K input is always produced by the b12167 CPU backend from the original float vector.
++struct In6{float d;int8_t z[256];int16_t sums[16];};
++static_assert(sizeof(In6)==292);
++using I6=__m256i;
++static __forceinline I6 read6(const void*p){return _mm256_loadu_si256((const I6*)p);}
++static __forceinline I6 fold6(Vec z){return _mm256_add_epi32(_mm512_castsi512_si256(z),_mm512_extracti64x4_epi64(z,1));}
++static __forceinline float final6(__m128 a){
++    a=_mm_add_ps(a,_mm_movehl_ps(a,a));a=_mm_add_ss(a,_mm_movehdup_ps(a));
++    return _mm_cvtss_f32(a);
++}
++static __forceinline float final6(__m256 a){
++    return final6(_mm_add_ps(_mm256_extractf128_ps(a,1),_mm256_castps256_ps128(a)));
++}
++static __forceinline __m128 min6(const In6&v,__m128i mn,float h,__m128 a){
++    I6 s=read6(v.sums);
++    auto four=_mm_madd_epi16(mn,_mm_hadd_epi16(_mm256_castsi256_si128(s),_mm256_extracti128_si256(s,1)));
++    return _mm_fmadd_ps(_mm_set1_ps(-v.d*h),_mm_cvtepi32_ps(four),a);
++}
++static __forceinline __m256 add6(const In6&v,float d,I6 sum,__m256 a){
++    return _mm256_fmadd_ps(_mm256_set1_ps(v.d*d),_mm256_cvtepi32_ps(sum),a);
++}
++static __forceinline void inner6(Vec code,Vec sc,const int8_t*x,const int8_t*y,Vec& a,Vec& b){
++    a=_mm512_dpwssd_epi32(a,_mm512_maddubs_epi16(code,_mm512_loadu_si512(x)),sc);
++    b=_mm512_dpwssd_epi32(b,_mm512_maddubs_epi16(code,_mm512_loadu_si512(y)),sc);
++}
++template<int J>
++static __forceinline void lane4(const Byte*r,Vec scales,const In6&x,const In6&y,Vec&a,Vec&b){
++    auto bits=read6(r+16+32*J);
++    Vec q=_mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(bits),_mm256_srli_epi16(bits,4),1),_mm512_set1_epi8(15));
++    Vec ix=_mm512_mask_set1_epi16(_mm512_set1_epi16(2*J),0xffff0000u,2*J+1);
++    inner6(q,_mm512_permutexvar_epi16(ix,scales),x.z+64*J,y.z+64*J,a,b);
++}
++static __forceinline Vec ix6(int n){
++    return _mm512_set_epi64(0x0001000100010001ll*(n+3),0x0001000100010001ll*(n+3),
++    0x0001000100010001ll*(n+2),0x0001000100010001ll*(n+2),0x0001000100010001ll*(n+1),
++    0x0001000100010001ll*(n+1),0x0001000100010001ll*n,0x0001000100010001ll*n);
++}
++template<int J>
++static __forceinline void lanes6(const Byte*r,Vec scales,const In6&x,const In6&y,Vec&a,Vec&b){
++    Vec lo=_mm512_loadu_si512(r+64*J);
++    Vec hi=_mm512_broadcast_i64x4(read6(r+128+32*J));
++    Vec h0=_mm512_mask_blend_epi32(0xff00,_mm512_slli_epi16(hi,4),_mm512_slli_epi16(hi,2));
++    Vec h1=_mm512_mask_blend_epi32(0xff00,hi,_mm512_srli_epi16(hi,2));
++    Vec q0=_mm512_or_si512(_mm512_and_si512(lo,_mm512_set1_epi8(15)),_mm512_and_si512(h0,_mm512_set1_epi8(48)));
++    Vec q1=_mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lo,4),_mm512_set1_epi8(15)),_mm512_and_si512(h1,_mm512_set1_epi8(48)));
++    inner6(q0,_mm512_permutexvar_epi16(ix6(8*J),scales),x.z+128*J,y.z+128*J,a,b);
++    inner6(q1,_mm512_permutexvar_epi16(ix6(8*J+4),scales),x.z+128*J+64,y.z+128*J+64,a,b);
++}
++template<int Kind>
++static __forceinline void paired6(const Byte*r,int nb,const In6*x,const In6*y,float&d0,float&d1){
++    __m256 m=_mm256_setzero_ps(),n=m;
++    __m128 e=_mm_setzero_ps(),f=e;
++    for(int i=0;i<nb;i++,r+=Kind==4?144:210){
++        Vec a=_mm512_setzero_si512(),b=a;
++        I6 p,q;
++        if constexpr(Kind==4){
++            U s[3];memcpy(s,r+4,12);
++            constexpr U M=0x3f3f3f3fu,B=0x0f0f0f0fu,H=0x03030303u;
++            U c=(s[2]&B)|(((s[0]>>6)&H)<<4),z=((s[2]>>4)&B)|(((s[1]>>6)&H)<<4);
++            I6 sc=_mm256_cvtepu8_epi16(_mm_set_epi32(z,s[1]&M,c,s[0]&M));
++            auto mn=_mm256_extracti128_si256(sc,1);
++            float h=half4(r+2);
++            e=min6(x[i],mn,h,e);f=min6(y[i],mn,h,f);
++            Vec k=_mm512_castsi256_si512(sc);
++            lane4<0>(r,k,x[i],y[i],a,b);lane4<1>(r,k,x[i],y[i],a,b);
++            lane4<2>(r,k,x[i],y[i],a,b);lane4<3>(r,k,x[i],y[i],a,b);
++            p=fold6(a);q=fold6(b);
++        }else{
++            I6 sc=_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(r+192)));
++            Vec k=_mm512_castsi256_si512(sc);
++            lanes6<0>(r,k,x[i],y[i],a,b);lanes6<1>(r,k,x[i],y[i],a,b);
++            p=_mm256_sub_epi32(fold6(a),_mm256_slli_epi32(_mm256_madd_epi16(read6(x[i].sums),sc),5));
++            q=_mm256_sub_epi32(fold6(b),_mm256_slli_epi32(_mm256_madd_epi16(read6(y[i].sums),sc),5));
++        }
++        float d=half4(r+(Kind==4?0:208));
++        m=add6(x[i],d,p,m);n=add6(y[i],d,q,n);
++    }
++    if constexpr(Kind==4){d0=final6(m)+final6(e);d1=final6(n)+final6(f);}
++    else{d0=final6(m);d1=final6(n);}
++}
++
++static __forceinline void inner15(Vec code,Vec sc,const int8_t*x,const int8_t*y,const int8_t*w,Vec& a,Vec& b,Vec& c3){
++    a=_mm512_dpwssd_epi32(a,_mm512_maddubs_epi16(code,_mm512_loadu_si512(x)),sc);
++    c3=_mm512_dpwssd_epi32(c3,_mm512_maddubs_epi16(code,_mm512_loadu_si512(w)),sc);
++    b=_mm512_dpwssd_epi32(b,_mm512_maddubs_epi16(code,_mm512_loadu_si512(y)),sc);
++}
++template<int J>
++static __forceinline void lane15(const Byte*r,Vec scales,const In6&x,const In6&y,const In6&w,Vec&a,Vec&b,Vec&c3){
++    auto bits=read6(r+16+32*J);
++    Vec q=_mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(bits),_mm256_srli_epi16(bits,4),1),_mm512_set1_epi8(15));
++    Vec ix=_mm512_mask_set1_epi16(_mm512_set1_epi16(2*J),0xffff0000u,2*J+1);
++    inner15(q,_mm512_permutexvar_epi16(ix,scales),x.z+64*J,y.z+64*J,w.z+64*J,a,b,c3);
++}
++template<int J>
++static __forceinline void lanes15(const Byte*r,Vec scales,const In6&x,const In6&y,const In6&w,Vec&a,Vec&b,Vec&c3){
++    Vec lo=_mm512_loadu_si512(r+64*J);
++    Vec hi=_mm512_broadcast_i64x4(read6(r+128+32*J));
++    Vec h0=_mm512_mask_blend_epi32(0xff00,_mm512_slli_epi16(hi,4),_mm512_slli_epi16(hi,2));
++    Vec h1=_mm512_mask_blend_epi32(0xff00,hi,_mm512_srli_epi16(hi,2));
++    Vec q0=_mm512_or_si512(_mm512_and_si512(lo,_mm512_set1_epi8(15)),_mm512_and_si512(h0,_mm512_set1_epi8(48)));
++    Vec q1=_mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lo,4),_mm512_set1_epi8(15)),_mm512_and_si512(h1,_mm512_set1_epi8(48)));
++    inner15(q0,_mm512_permutexvar_epi16(ix6(8*J),scales),x.z+128*J,y.z+128*J,w.z+128*J,a,b,c3);
++    inner15(q1,_mm512_permutexvar_epi16(ix6(8*J+4),scales),x.z+128*J+64,y.z+128*J+64,w.z+128*J+64,a,b,c3);
++}
++template<int Kind>
++static __forceinline void triple15(const Byte*r,int nb,const In6*x,const In6*y,const In6*w,float&d0,float&d1,float&d2){
++    __m256 m=_mm256_setzero_ps(),n=m,m3=m;
++    __m128 e=_mm_setzero_ps(),f=e,e3=e;
++    for(int i=0;i<nb;i++,r+=Kind==4?144:210){
++        Vec a=_mm512_setzero_si512(),b=a,c3=a;
++        I6 p,q,p3;
++        if constexpr(Kind==4){
++            U s[3];memcpy(s,r+4,12);
++            constexpr U M=0x3f3f3f3fu,B=0x0f0f0f0fu,H=0x03030303u;
++            U c=(s[2]&B)|(((s[0]>>6)&H)<<4),z=((s[2]>>4)&B)|(((s[1]>>6)&H)<<4);
++            I6 sc=_mm256_cvtepu8_epi16(_mm_set_epi32(z,s[1]&M,c,s[0]&M));
++            auto mn=_mm256_extracti128_si256(sc,1);
++            float h=half4(r+2);
++            e=min6(x[i],mn,h,e);f=min6(y[i],mn,h,f);e3=min6(w[i],mn,h,e3);
++            Vec k=_mm512_castsi256_si512(sc);
++            lane15<0>(r,k,x[i],y[i],w[i],a,b,c3);lane15<1>(r,k,x[i],y[i],w[i],a,b,c3);
++            lane15<2>(r,k,x[i],y[i],w[i],a,b,c3);lane15<3>(r,k,x[i],y[i],w[i],a,b,c3);
++            p=fold6(a);q=fold6(b);p3=fold6(c3);
++        }else{
++            I6 sc=_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(r+192)));
++            Vec k=_mm512_castsi256_si512(sc);
++            lanes15<0>(r,k,x[i],y[i],w[i],a,b,c3);lanes15<1>(r,k,x[i],y[i],w[i],a,b,c3);
++            p=_mm256_sub_epi32(fold6(a),_mm256_slli_epi32(_mm256_madd_epi16(read6(x[i].sums),sc),5));
++            p3=_mm256_sub_epi32(fold6(c3),_mm256_slli_epi32(_mm256_madd_epi16(read6(w[i].sums),sc),5));
++            q=_mm256_sub_epi32(fold6(b),_mm256_slli_epi32(_mm256_madd_epi16(read6(y[i].sums),sc),5));
++        }
++        float d=half4(r+(Kind==4?0:208));
++        m=add6(x[i],d,p,m);n=add6(y[i],d,q,n);m3=add6(w[i],d,p3,m3);
++    }
++    if constexpr(Kind==4){d0=final6(m)+final6(e);d1=final6(n)+final6(f);d2=final6(m3)+final6(e3);}
++    else{d0=final6(m);d1=final6(n);d2=final6(m3);}
++}
++
++static int mode,cols,patched;
++static uint64_t bytes;
++struct alignas(64) Job {
++    ggml_tensor* t;
++    std::atomic<int> ticket;
++    int saved[GGML_MAX_OP_PARAMS/4];
++};
++static Job tasks[4];
++static void setup(){
++    mode=getenv("DENSE_FUSE")?atoi(getenv("DENSE_FUSE")):0;
++    auto mod=GetModuleHandleW(L"ggml-cpu-zen4.dll");GGML_ASSERT(mod);
++    auto types=(decltype(&ggml_get_type_traits_cpu))GetProcAddress(mod,"ggml_get_type_traits_cpu");GGML_ASSERT(types);
++    quant=types(GGML_TYPE_Q8_K)->from_float;GGML_ASSERT(quant);
++    for(auto t:{GGML_TYPE_Q4_K,GGML_TYPE_Q6_K}){
++        ref[t]=types(t)->vec_dot;GGML_ASSERT(ref[t]&&types(t)->vec_dot_type==GGML_TYPE_Q8_K);
++    }
++}
++static void run(ggml_tensor*t,int th,int nt,void*user){
++    auto& job=*static_cast<Job*>(user);
++    GGML_ASSERT(nt==8&&job.t==t);
++    auto w=t->src[0],x=t->src[1];
++    const int n=int(w->ne[0]),rows=int(w->ne[1]);
++    alignas(64) In6 v[4][80];float* dst[4];
++    for(int j=0;j<cols;++j){
++        quant((float*)((Byte*)x->data+j*x->nb[1]),v[j],n);
++        dst[j]=(float*)((Byte*)t->data+j*t->nb[1]);
++    }
++    auto block=[&](int start,int stop){
++        for(int i=start;i<stop;i++){
++            auto r=(const Byte*)w->data+i*w->nb[1];
++            if(cols==3 && mode!=1){
++                if(w->type==GGML_TYPE_Q4_K)triple15<4>(r,n/256,v[0],v[1],v[2],dst[0][i],dst[1][i],dst[2][i]);
++                else triple15<6>(r,n/256,v[0],v[1],v[2],dst[0][i],dst[1][i],dst[2][i]);
++            }else{
++            for(int j=0;j+1<cols;j+=2){
++                if(w->type==GGML_TYPE_Q4_K)paired6<4>(r,n/256,v[j],v[j+1],dst[j][i],dst[j+1][i]);
++                else paired6<6>(r,n/256,v[j],v[j+1],dst[j][i],dst[j+1][i]);
++            }
++            if(cols&1)ref[w->type](n,dst[cols-1]+i,0,r,0,v[cols-1],0,1);
++            }
++            if(mode==8)for(int j=0;j<cols;j++){
++                float a;ref[w->type](n,&a,0,r,0,v[j],0,1);GGML_ASSERT(!memcmp(&a,dst[j]+i,4));
++            }
++        }
++    };
++    if(rows<2048||mode==4){block(th*rows/nt,(th+1)*rows/nt);return;}
++    const int tile=mode==5?(n>=8192?32:128):(n>=8192?8:64);
++    for(int i=th*tile;i<rows;i=(nt+job.ticket.fetch_add(1,std::memory_order_relaxed))*tile)
++        block(i,std::min(rows,i+tile));
++}
++static void patch(ggml_tensor* t){
++    if(!mode||cols<2||t->op!=GGML_OP_MUL_MAT)return;
++    auto w=t->src[0],x=t->src[1];
++    if(w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q6_K)return;
++    if(mode==3 && w->type!=GGML_TYPE_Q4_K)return;
++    GGML_ASSERT(patched<4&&cols<=4&&t->ne[1]==cols&&x->ne[1]==cols&&x->type==GGML_TYPE_F32&&t->type==GGML_TYPE_F32);
++    GGML_ASSERT(t->ne[2]==1&&t->ne[3]==1&&w->ne[0]==x->ne[0]&&w->ne[1]==t->ne[0]);
++    GGML_ASSERT(w->ne[0]%256==0&&w->ne[0]<=80*256&&x->nb[0]==4&&t->nb[0]==4&&ggml_is_contiguous(w));
++    auto& j=tasks[patched++];j.t=t;j.ticket.store(0,std::memory_order_relaxed);
++    memcpy(j.saved,t->op_params,sizeof j.saved);
++    struct Op{ggml_custom_op_t fn;int n;void*ptr;} op={run,8,&j};
++    memcpy(t->op_params,&op,sizeof op);t->op=GGML_OP_CUSTOM;bytes+=ggml_nbytes(w);
++}
++static void restore(){
++    for(int i=0;i<patched;++i){
++        auto& j=tasks[i];GGML_ASSERT(j.t->op==GGML_OP_CUSTOM);
++        memcpy(j.t->op_params,j.saved,sizeof j.saved);j.t->op=GGML_OP_MUL_MAT;
++    }
++}
++
++static ggml_status execute(ggml_backend_t b,ggml_cgraph *g,int n){
++    static const bool enabled=std::getenv("DENSE_FUSE") && std::atoi(std::getenv("DENSE_FUSE"));
++    if(!enabled || n<2 || n>3)return ggml_backend_graph_compute(b,g);
++    if(!quant)setup();
++    cols=n;patched=0;
++    for(int i=0;i<g->n_nodes;i++)patch(g->nodes[i]);
++    auto ec=ggml_backend_graph_compute(b,g);
++    restore();
++    return ec;
++}
++}
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -12,6 +12,12 @@
+ #include "ggml-backend-impl.h"
+ #include "ggml-alloc.h"
+ #include "ggml-impl.h"
++#include "hybrid_sched_b12167.h"
++#include "v4_trace.h"
++#include "v4_compact.h"
++#include "fuse.h"
++#include "split_attention.h"
++#include "compact_channel.h"
+ 
+ #include <assert.h>
+ #include <limits.h>
+@@ -171,6 +177,7 @@
+ 
+ ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+     GGML_ASSERT(buft);
++    if (compact_ffn::select(buft,tensors,n_tensors)) return compact_ffn::allocate(buft,tensors,n_tensors);
+     if (buft->iface.alloc_buffer_n) {
+         return buft->iface.alloc_buffer_n(buft, tensors, n_tensors);
+     }
+@@ -321,6 +328,7 @@
+ }
+ 
+ bool ggml_backend_buffer_is_host(ggml_backend_buffer_t buffer) {
++    if (auto * s=compact_ffn::lookup(buffer)) return s->loaded==s->parts.size();
+     return ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer));
+ }
+ 
+@@ -682,6 +690,7 @@
+         return;
+     }
+ 
++    dense_v4::state_read read(sizes,n_tensors);
+     std::vector<void *> data_ptrs(n_tensors);
+     for (size_t i = 0; i < n_tensors; i++) {
+         data_ptrs[i] = (char *) data + data_offsets[i];
+@@ -830,6 +839,14 @@
+ // backend copy
+ 
+ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor * dst) {
++    GGML_ASSERT(!compact_ffn::find(dst));
++    if (auto * s=compact_ffn::find(src)) {
++        if(ggml_backend_buffer_is_host(dst->buffer)) {
++            GGML_ASSERT(ggml_nbytes(src)==ggml_nbytes(dst) && ggml_is_contiguous(dst));
++            s->read(s->parts.at(src),(char*)dst->data);
++        } else GGML_ASSERT(compact_ffn::restore(src,dst));
++        return;
++    }
+     GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
+ 
+     if (src == dst) {
+@@ -1173,6 +1190,9 @@
+ #endif
+ 
+ struct ggml_backend_sched_split {
++    bool dense_overlap_next;
++    bool dense_channel_private_uses;
++    bool dense_channel_reported;
+     int backend_id;
+     int i_start;
+     int i_end;
+@@ -1183,7 +1203,12 @@
+     struct ggml_cgraph graph;
+ };
+ 
++namespace dense_dma_prefetch { struct storage; }
+ struct ggml_backend_sched {
++    dense_dma_prefetch::storage * up_windows;
++    dense_channel::cache * channels;
++    dense_channel::cache * small[5];
++    ggml_backend_event_t dense_input_ready;
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
+ 
+@@ -1252,6 +1277,8 @@
+ #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
+ #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
+ #define tensor_copy(tensor, backend_id, copy_id) tensor_id_copy(hash_id(tensor), backend_id, copy_id)
++
++#include "v4_prefetch.h"
+ 
+ static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split * split) {
+     int new_cap = GGML_SCHED_MAX_SPLIT_INPUTS;
+@@ -1374,10 +1401,20 @@
+             }
+             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
++                // The 24-head Q norm crosses the CUDA auto-offload threshold when
++                // verifying two positions. Keep host norm + following RoPE on the
++                // same device as for a single query, leaving the projections batched.
++                if (src_backend_id == sched->n_backends-1 && ggml_backend_buffer_is_host(src->buffer) &&
++                    tensor->op==GGML_OP_MUL && tensor->ne[0]==256 && tensor->ne[1]==24 &&
++                    tensor->ne[2]>=2 && tensor->ne[2]<=3 && tensor->ne[3]==1 &&
++                    strstr(src->name,".attn_q_norm.weight") && getenv("DENSE_QCPU")) {
++                    SET_CAUSE(tensor, "13.qrope");
++                    return src_backend_id;
++                }
+                 // check if a backend with higher prio wants to offload the op
+                 if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
+                     for (int b = 0; b < src_backend_id; b++) {
+-                        if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
++                        if (ggml_backend_supports_op(sched->backends[b], tensor) && (ggml_backend_offload_op(sched->backends[b], tensor) || (b==0 && dense_v4::offload(tensor,src,compact_ffn::find(src)!=nullptr)))) {
+                             SET_CAUSE(tensor, "1.off");
+                             return b;
+                         }
+@@ -1704,6 +1741,25 @@
+ 
+     // pass 5: split graph, find tensors that need to be copied
+     {
++        std::vector<bool> pairs;
++        if (dense_hybrid::execution_mode() != dense_hybrid::mode::off &&
++                sched->n_backends == 2 && sched->n_copies == 1 && dense_hybrid::is_cuda(sched->backends[0])) {
++            pairs.resize(graph->n_nodes, false);
++            for (int j = 0; j + 1 < graph->n_nodes; ++j) {
++                ggml_tensor * left = graph->nodes[j];
++                ggml_tensor * right = graph->nodes[j + 1];
++                if (tensor_backend_id(left) != tensor_backend_id(right) &&
++                        dense_hybrid::independent_pair(left, right) &&
++                        ggml_backend_buffer_is_host(left->src[0]->buffer) !=
++                        ggml_backend_buffer_is_host(right->src[0]->buffer)) {
++                    pairs[j] = true;
++                    ++j;
++                }
++            }
++        }
++        const auto starts_pair = [&pairs](int index) {
++            return index >= 0 && !pairs.empty() && pairs[index];
++        };
+         int i_split = 0;
+         struct ggml_backend_sched_split * split = &sched->splits[0];
+         // find the backend of the first split, skipping view ops
+@@ -1717,6 +1773,7 @@
+         }
+         split->i_start = 0;
+         split->n_inputs = 0;
++        split->dense_overlap_next = false;
+         int cur_backend_id = split->backend_id;
+         for (; i < graph->n_nodes; i++) {
+             struct ggml_tensor * node = graph->nodes[i];
+@@ -1749,7 +1806,8 @@
+                 }
+             }
+ 
+-            if (node_backend_id != cur_backend_id || need_new_split) {
++            const bool isolate_pair = i > split->i_start && (starts_pair(i) || starts_pair(i - 2));
++            if (node_backend_id != cur_backend_id || need_new_split || isolate_pair) {
+                 split->i_end = i;
+                 i_split++;
+                 if (i_split >= sched->splits_capacity) {
+@@ -1767,6 +1825,10 @@
+                 split->i_start = i;
+                 split->n_inputs = 0;
+                 cur_backend_id = node_backend_id;
++            }
++
++            if (i == split->i_start) {
++                split->dense_overlap_next = starts_pair(i);
+             }
+ 
+             // find inputs that are not on the same backend
+@@ -2006,6 +2068,44 @@
+         graph_copy->leafs[graph_copy->n_leafs++] = leaf;
+     }
+ 
++    {
++        std::unordered_set<const ggml_tensor *> view_sources;
++        const bool checking = std::getenv("DENSE_CHANNEL_BLOCKS") != nullptr;
++        if (checking) {
++            const auto remember_aliases = [&](const ggml_tensor * t) {
++                while (t && t->view_src) {
++                    t = t->view_src;
++                    if (!view_sources.insert(t).second) break;
++                }
++            };
++            for (int j = 0; j < graph->n_nodes; ++j) remember_aliases(graph->nodes[j]);
++            for (int j = 0; j < graph->n_leafs; ++j) remember_aliases(graph->leafs[j]);
++        }
++        for (int i = 0; i < sched->n_splits; ++i) {
++            auto & split = sched->splits[i];
++            auto & sg = split.graph;
++            split.dense_channel_reported = false;
++            split.dense_channel_private_uses = false;
++            if (!checking || split.backend_id != 1 || sg.n_nodes != 4) continue;
++            if (sg.nodes[0]->op != GGML_OP_MUL_MAT || sg.nodes[1]->op != GGML_OP_MUL_MAT ||
++                    sg.nodes[2]->op != GGML_OP_GLU || sg.nodes[3]->op != GGML_OP_MUL_MAT) continue;
++            bool safe = true;
++            for (int j = 0; j < 3; ++j) {
++                const auto * t = sg.nodes[j];
++                if (!ggml_node_has_n_uses(&sg, j, 1) || view_sources.count(t) ||
++                        !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++                    std::fprintf(stderr, "channel-uses rejected node=%s full_uses=%d flags=%d view=%d aliases=%d\n",
++                        t->name, int(ggml_node_get_use_count(&sg,j)), int(t->flags),
++                        int(t->view_src != nullptr), int(view_sources.count(t) != 0));
++                    safe = false;
++                }
++            }
++            // apply() independently checks that these precise edges connect the
++            // two mul_mat outputs to SWIGLU and the SWIGLU output to down.
++            split.dense_channel_private_uses = safe;
++        }
++    }
++
+     // set ids for all splits
+     for (int i = 0; i < sched->n_splits; ++i) {
+         sched->splits[i].graph.uid = ggml_graph_next_uid();
+@@ -2086,6 +2186,12 @@
+     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+ 
++    if (compact_ffn::find(input)) {
++        GGML_ASSERT(split_backend_id==0 && dense_hybrid::is_cuda(split_backend));
++        ggml_backend_synchronize(split_backend);
++        GGML_ASSERT(compact_ffn::restore(input,input_cpy));
++        return;
++    }
+     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+@@ -2118,14 +2224,127 @@
+         } else {
+             ggml_backend_synchronize(split_backend);
+         }
+-        ggml_backend_tensor_copy(input, input_cpy);
+-    }
++        if (!(split_backend_id == 0 && dense_hybrid::is_cuda(split_backend) &&
++                dense_channel::restore(sched->channels, input, input_cpy))) {
++            ggml_backend_tensor_copy(input, input_cpy);
++        }
++    }
++}
++
++static bool dense_queue_gpu_input(ggml_backend_sched_t sched,
++                                      ggml_backend_sched_split * split, ggml_tensor * src,
++                                      int split_id, unsigned step) {
++    auto * gpu = sched->backends[0];
++    if (split->backend_id != 0 || !gpu->iface.set_tensor_async || (src->flags & GGML_TENSOR_FLAG_INPUT) ||
++            !src->buffer || src->type != GGML_TYPE_F32 || ggml_nrows(src) != 1 || !ggml_is_contiguous(src) ||
++            dense_hybrid::is_weight(src) || ggml_backend_sched_get_tensor_backend(sched, src) != sched->backends[1]) {
++        return false;
++    }
++    auto * dst = tensor_copy(src, split->backend_id, sched->cur_copy);
++    const auto host_buft = ggml_backend_dev_host_buffer_type(gpu->device);
++    if (!dst->buffer || !host_buft || ggml_backend_buffer_get_type(src->buffer) != host_buft ||
++            ggml_backend_buffer_get_type(dst->buffer) != ggml_backend_get_default_buffer_type(gpu)) {
++        return false;
++    }
++    dense_hybrid::observation transfer(step, split_id, ggml_backend_name(gpu),
++                                        "upload_enqueue", ggml_nbytes(src), src->name);
++    ggml_backend_tensor_set_async(gpu, dst, src->data, 0, ggml_nbytes(src));
++    return true;
++}
++
++static void dense_drain_upload(ggml_backend_sched_t sched, bool & pending, int split_id, unsigned step) {
++    if (pending) {
++        auto * gpu = sched->backends[0];
++        dense_hybrid::observation wait(step, split_id, ggml_backend_name(gpu), "upload_wait");
++        ggml_backend_synchronize(gpu);
++        pending = false;
++    }
++}
++
++static void dense_prepare_inputs(ggml_backend_sched_t sched, int split_id, unsigned step, bool * pending) {
++    auto * split = &sched->splits[split_id];
++    const char * backend = ggml_backend_name(sched->backends[split->backend_id]);
++    // Keep weights last so the existing callback can use the split's activation copies.
++    for (const bool weights : {false, true}) {
++        for (int i = 0; i < split->n_inputs; ++i) {
++            auto * input = split->inputs[i];
++            if (weights == ggml_backend_sched_is_host_weight(input)) {
++                if (pending && !weights && dense_queue_gpu_input(sched, split, input, split_id, step)) {
++                    *pending = true;
++                    continue;
++                }
++                dense_hybrid::observation transfer(step, split_id, backend, "copy_input",
++                                                    step ? ggml_nbytes(input) : 0, input->name);
++                ggml_backend_sched_copy_input(sched, split, input);
++            }
++        }
++    }
++}
++
++static enum ggml_status dense_submit(ggml_backend_sched_t sched, int split_id, unsigned step) {
++    auto * split = &sched->splits[split_id];
++    auto * backend = sched->backends[split->backend_id];
++    const size_t weights = step ? dense_hybrid::weight_bytes(split->graph) : 0;
++    const char * last = split->graph.n_nodes ? split->graph.nodes[split->graph.n_nodes - 1]->name : "";
++    dense_hybrid::observation compute(step, split_id, ggml_backend_name(backend), "compute", weights, last);
++    if (split->backend_id==1 && std::getenv("DENSE_COMPACT_FFN")) {
++        compact_ffn::materialized fallback(split->graph);
++        dense_v4::scope t(dense_v4::CPU_MATMUL);
++        if(!fallback.edges.empty()) return ggml_backend_graph_compute(backend,&split->graph);
++        return ggml_backend_graph_compute_async(backend,&split->graph);
++    }
++    if(split_attention::body && split_attention::batch>=2 && split_attention::batch<=3){
++        return split_attention::submit(backend,&split->graph);
++    }
++    return ggml_backend_graph_compute_async(backend, &split->graph);
++}
++
++static bool dense_queue_cpu_input(ggml_backend_sched_t sched, int cpu_id, int gpu_id, unsigned step) {
++    auto * gpu = sched->backends[0];
++    auto * cpu = &sched->splits[cpu_id];
++    if (cpu->n_inputs != 1 || sched->splits[gpu_id].n_inputs != 0 || !gpu->iface.get_tensor_async) {
++        return false;
++    }
++    auto * src = cpu->inputs[0];
++    auto * dst = tensor_copy(src, cpu->backend_id, sched->cur_copy);
++    const auto host_buft = ggml_backend_dev_host_buffer_type(gpu->device);
++    if (!src->buffer || !dst->buffer || !host_buft || !ggml_backend_buffer_is_host(dst->buffer) ||
++            ggml_backend_buffer_get_type(src->buffer) != ggml_backend_get_default_buffer_type(gpu) ||
++            ggml_backend_buffer_get_type(dst->buffer) != host_buft || !ggml_is_contiguous(src) ||
++            ggml_backend_sched_get_tensor_backend(sched, src) != gpu) {
++        return false;
++    }
++    if (!sched->dense_input_ready) {
++        sched->dense_input_ready = ggml_backend_event_new(gpu->device);
++        if (!sched->dense_input_ready) {
++            return false;
++        }
++    }
++    dense_hybrid::observation transfer(step, cpu_id, "CPU", "copy_enqueue", ggml_nbytes(src), src->name);
++    ggml_backend_tensor_get_async(gpu, src, dst->data, 0, ggml_nbytes(src));
++    ggml_backend_event_record(sched->dense_input_ready, gpu);
++    return true;
+ }
+ 
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
++    const unsigned step = dense_hybrid::start_step();
++    if(std::getenv("DENSE_COMPACT_FFN")) {
++        GGML_ASSERT(!sched->callback_eval && sched->n_copies==1 && sched->n_backends==2 &&
++                    dense_hybrid::is_cuda(sched->backends[0]) && dense_hybrid::execution_mode()==dense_hybrid::mode::off);
++    }
++    dense_dma_prefetch::pass up_pass(sched,sched->up_windows);
++    dense_hybrid::observation graph(step, -1, "sched", "graph");
++    const auto mode = dense_hybrid::execution_mode();
++    const bool async_upload = (std::getenv("DENSE_V4_FAST") && std::getenv("DENSE_COMPACT_FFN") &&
++        !sched->callback_eval && sched->n_backends==2 && sched->n_copies==1 && dense_hybrid::is_cuda(sched->backends[0])) ||
++        mode == dense_hybrid::mode::upload && !sched->callback_eval &&
++        sched->n_backends == 2 && sched->n_copies == 1 && dense_hybrid::is_cuda(sched->backends[0]) &&
++        std::any_of(splits, splits + sched->n_splits,
++                    [](const ggml_backend_sched_split & split) { return split.dense_overlap_next; });
++    bool upload_pending = false;
+     int prev_backend_id = -1;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+@@ -2133,9 +2352,56 @@
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+ 
++        if (split->dense_overlap_next && !sched->callback_eval &&
++                mode != dense_hybrid::mode::serial &&
++                split_id + 1 < sched->n_splits && split->graph.n_nodes == 1 &&
++                splits[split_id + 1].graph.n_nodes == 1) {
++            const int gpu_id = split_backend_id == 0 ? split_id : split_id + 1;
++            const int cpu_id = split_backend_id == 1 ? split_id : split_id + 1;
++            auto * gpu = sched->backends[0];
++            const bool queued = (mode == dense_hybrid::mode::event || async_upload) &&
++                dense_queue_cpu_input(sched, cpu_id, gpu_id, step);
++            if (!queued) {
++                // Complete the producing split before moving the shared activation.
++                {
++                    dense_hybrid::observation wait(step, gpu_id, ggml_backend_name(gpu), "fork_wait");
++                    ggml_backend_synchronize(gpu);
++                }
++                upload_pending = false;
++                dense_prepare_inputs(sched, cpu_id, step, nullptr);
++                dense_prepare_inputs(sched, gpu_id, step, nullptr);
++            }
++            auto status = dense_submit(sched, gpu_id, step);
++            if (queued) {
++                // The CPU needs the activation copy, while the GPU projection can already run.
++                dense_hybrid::observation wait(step, gpu_id, ggml_backend_name(gpu), "input_ready_wait");
++                ggml_backend_event_synchronize(sched->dense_input_ready);
++                upload_pending = false;
++            }
++            if (status == GGML_STATUS_SUCCESS) {
++                status = dense_submit(sched, cpu_id, step);
++            }
++            {
++                dense_hybrid::observation wait(step, gpu_id, ggml_backend_name(gpu), "join_wait");
++                ggml_backend_synchronize(gpu);
++            }
++            if (status != GGML_STATUS_SUCCESS) {
++                return status;
++            }
++            prev_backend_id = splits[++split_id].backend_id;
++            continue;
++        }
++
++        // A queued upload can outlive its submit call. Protect its CPU source before
++        // any subsequent CPU split can overwrite the staging buffer.
++        if (split_backend_id == 1) {
++            dense_drain_upload(sched, upload_pending, split_id, step);
++        }
++
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++            dense_hybrid::observation wait(step, split_id, ggml_backend_name(sched->backends[prev_backend_id]), "split_wait");
+             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+             } else {
+@@ -2143,22 +2409,26 @@
+             }
+         }
+ 
+-        // copy the input tensors to the split backend
+-        // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+-            if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+-            }
+-        }
+-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+-            if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+-            }
+-        }
++        dense_prepare_inputs(sched, split_id, step, async_upload ? &upload_pending : nullptr);
+ 
+         if (!sched->callback_eval) {
+-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++
++            const bool streamed = up_pass.run(sched,split_id,step);
++            const bool channel = !streamed && split->dense_channel_private_uses && split_backend_id == 1 && sched->n_copies == 1 && sched->n_backends == 2 &&
++                split->n_inputs == 1 && dense_hybrid::is_cuda(sched->backends[0]) &&
++                ggml_backend_sched_get_tensor_backend(sched,split->inputs[0]) == sched->backends[0] &&
++                tensor_copy(split->inputs[0],split_backend_id,sched->cur_copy) ==
++                    split->graph.nodes[0]->src[1] &&
++                dense_channel::apply((ggml_nrows(split->inputs[0])>=2 && ggml_nrows(split->inputs[0])<=4?sched->small[ggml_nrows(split->inputs[0])]:sched->channels),split_backend,sched->backends[0],
++                                     split->graph,split->inputs[0],step,split_id);
++            if (channel && !split->dense_channel_reported) {
++                split->dense_channel_reported = true;
++                std::fprintf(stderr, "channel-uses accepted gate=%s full_uses=1,1,1 outputs=0 views=0 aliases=0\n",
++                             split->graph.nodes[2]->src[0]->src[0]->name);
++            }
++            enum ggml_status ec = (channel || streamed) ? GGML_STATUS_SUCCESS : dense_submit(sched, split_id, step);
+             if (ec != GGML_STATUS_SUCCESS) {
++                dense_drain_upload(sched, upload_pending, split_id, step);
+                 return ec;
+             }
+         } else {
+@@ -2203,6 +2473,7 @@
+         prev_backend_id = split_backend_id;
+     }
+ 
++    dense_drain_upload(sched, upload_pending, -1, step);
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+@@ -2287,6 +2558,10 @@
+             ggml_backend_event_free(sched->events[b][c]);
+         }
+     }
++    delete sched->up_windows;
++    for(auto * s:sched->small)delete s;
++    delete sched->channels;
++    ggml_backend_event_free(sched->dense_input_ready);
+     ggml_gallocr_free(sched->galloc);
+     ggml_free(sched->ctx);
+     ggml_hash_set_free(&sched->hash_set);
+@@ -2387,6 +2662,27 @@
+         }
+     }
+ 
++    dense_v4::graph report(graph);
++    split_attention::begin(graph);
++    if(dense_v4::profile()){
++        int gates=0,lo=999,hi=-1,rows=0,heads=0,hrows=0,mm=0;
++        size_t payload=0, rows_b=0;
++        for (int i=0;i<graph->n_nodes;++i) {
++            auto * op=graph->nodes[i];
++            if(op->op!=GGML_OP_MUL_MAT || !op->src[0] || !op->src[1]) continue;
++            auto * w=op->src[0];
++            if(!ggml_is_quantized(w->type)) continue;
++            auto n=ggml_nrows(op->src[1]);
++            ++mm;payload+=ggml_nbytes(w);rows_b+=n*ggml_nbytes(w);
++            if(std::strstr(w->name,"output.weight")){++heads;hrows+=int(n);}
++            int j;
++            if(std::sscanf(w->name,"blk.%d.",&j)==1 && std::strstr(w->name,".ffn_gate.weight")){
++                lo=std::min(lo,j);hi=std::max(hi,j);++gates;rows=int(n);
++            }
++        }
++        std::fprintf(stderr,"v12pass lo=%d hi=%d gates=%d rows=%d head=%d hrows=%d qops=%d once=%zu perrow=%zu\n",
++            lo,hi,gates,rows,heads,hrows,mm,payload,rows_b);
++    }
+     return ggml_backend_sched_compute_splits(sched);
+ }
+ 
+diff --git a/ggml/src/hybrid_dma_matvec.h b/ggml/src/hybrid_dma_matvec.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/hybrid_dma_matvec.h
+@@ -0,0 +1,59 @@
++#pragma once
++// Included from dense_channel's namespace, after the graph has verified
++// a SwiGLU FFN. One transient CUDA matrix is shared by all eligible layers.
++struct stream_up {
++    ggml_context * ctx = nullptr;
++    ggml_backend_buffer_t buffer = nullptr;
++    ggml_tensor * weight = nullptr, * x = nullptr, * y = nullptr;
++    ggml_cgraph * graph = nullptr;
++    ~stream_up() { ggml_backend_buffer_free(buffer); ggml_free(ctx); }
++
++    bool run(ggml_backend_t cpu, ggml_backend_t gpu, ggml_cgraph & original,
++             ggml_tensor * source, ggml_tensor * gate, ggml_tensor * up,
++             int layer, unsigned step, int split_id) {
++        auto * w = up->src[0];
++        const auto pinned = ggml_backend_dev_host_buffer_type(gpu->device);
++        if (!w || !pinned || !gpu->iface.set_tensor_async || !gpu->iface.get_tensor_async ||
++                !ggml_is_contiguous(w) || !ggml_is_contiguous(up) || !up->buffer ||
++                ggml_backend_buffer_get_type(w->buffer) != pinned ||
++                ggml_backend_buffer_get_type(up->buffer) != pinned) return false;
++        auto disjoint = [](const ggml_tensor * a, const ggml_tensor * b) {
++            const auto x = (uintptr_t)a->data, y = (uintptr_t)b->data;
++            return x + ggml_nbytes(a) <= y || y + ggml_nbytes(b) <= x;
++        };
++        if (!disjoint(up,gate) || !disjoint(up,gate->src[1])) return false;
++        if (!ctx) {
++            ctx = ggml_init({65536, nullptr, true});
++            weight = ggml_dup_tensor(ctx, w);
++            x = ggml_dup_tensor(ctx, source);
++            y = ggml_mul_mat(ctx, weight, x);
++            graph = ggml_new_graph_custom(ctx, 16, false);
++            ggml_build_forward_expand(graph, y);
++            buffer = ggml_backend_alloc_ctx_tensors(ctx, gpu);
++            GGML_ASSERT(buffer);
++            std::fprintf(stderr,"stream_up shared_gpu_alloc=%zu payload=%zu\n",
++                         ggml_backend_buffer_get_size(buffer),ggml_nbytes(w));
++        }
++        if (!ggml_are_same_shape(weight,w) || weight->type != w->type ||
++                !ggml_are_same_shape(source,x) || !ggml_are_same_shape(y,up)) return false;
++        if (layers.insert(layer).second) std::fprintf(stderr,"stream_up layer=%d bytes=%zu\n",layer,ggml_nbytes(w));
++        x->buffer = source->buffer; x->data = source->data;
++        ggml_backend_tensor_set_async(gpu, weight, w->data, 0, ggml_nbytes(w));
++        GGML_ASSERT(ggml_backend_graph_compute_async(gpu, graph) == GGML_STATUS_SUCCESS);
++        ggml_backend_tensor_get_async(gpu, y, up->data, 0, ggml_nbytes(y));
++        int gi = original.nodes[0] == gate ? 0 : 1;
++        auto gate_graph = ggml_graph_view(&original,gi,gi+1);
++        auto tail_graph = ggml_graph_view(&original,2,4);
++        {
++            dense_hybrid::observation measure(step,split_id,"CPU","compute",0,gate->name);
++            GGML_ASSERT(ggml_backend_graph_compute(cpu, &gate_graph) == GGML_STATUS_SUCCESS);
++        }
++        ggml_backend_synchronize(gpu);
++        {
++            dense_hybrid::observation measure(step,split_id,"CPU","compute",0,original.nodes[3]->name);
++            GGML_ASSERT(ggml_backend_graph_compute(cpu, &tail_graph) == GGML_STATUS_SUCCESS);
++        }
++        return true;
++    }
++    std::unordered_set<int> layers;
++};
+diff --git a/ggml/src/hybrid_sched_b12167.h b/ggml/src/hybrid_sched_b12167.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/hybrid_sched_b12167.h
+@@ -0,0 +1,79 @@
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <unordered_set>
++
++namespace dense_hybrid {
++
++enum class mode { off, serial, parallel, event, upload };
++
++inline mode execution_mode() {
++    static const mode selected = [] {
++        const char * value = std::getenv("DENSE_HYBRID_OVERLAP");
++        if (value && std::strcmp(value, "parallel") == 0) {
++            return mode::parallel;
++        }
++        if (value && std::strcmp(value, "serial") == 0) {
++            return mode::serial;
++        }
++        if (value && std::strcmp(value, "event") == 0) {
++            return mode::event;
++        }
++        if (value && std::strcmp(value, "upload") == 0) {
++            return mode::upload;
++        }
++        return mode::off;
++    }();
++    return selected;
++}
++
++inline unsigned start_step() { return 0; }
++inline long long timestamp_ns() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++struct observation {
++    observation(unsigned, int, const char *, const char *, size_t = 0, const char * = "") {}
++};
++inline bool is_cuda(ggml_backend_t backend) {
++    return std::strncmp(ggml_backend_name(backend), "CUDA", 4) == 0;
++}
++
++inline bool is_weight(const ggml_tensor * tensor) {
++    return tensor && tensor->buffer &&
++        ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++}
++
++inline bool single_matvec(const ggml_tensor * node) {
++    return node->op == GGML_OP_MUL_MAT && !node->view_src &&
++        node->type == GGML_TYPE_F32 && ggml_n_dims(node) <= 2 && ggml_nrows(node) == 1 &&
++        is_weight(node->src[0]) && ggml_is_quantized(node->src[0]->type) &&
++        ggml_n_dims(node->src[0]) == 2 && ggml_is_contiguous(node->src[0]) &&
++        node->src[1]->type == GGML_TYPE_F32 && ggml_nrows(node->src[1]) == 1 &&
++        ggml_is_contiguous(node->src[1]);
++}
++
++inline bool independent_pair(const ggml_tensor * first, const ggml_tensor * second) {
++    return single_matvec(first) && single_matvec(second) && first->src[1] == second->src[1] &&
++        first->src[0] != second->src[0] && ggml_are_same_shape(first, second);
++}
++
++inline size_t weight_bytes(const ggml_cgraph & graph) {
++    std::unordered_set<const ggml_tensor *> visited;
++    size_t result = 0;
++    for (int i = 0; i < graph.n_nodes; ++i) {
++        for (auto * src : graph.nodes[i]->src) {
++            if (is_weight(src) && visited.insert(src).second) {
++                result += ggml_nbytes(src);
++            }
++        }
++    }
++    return result;
++}
++
++} // namespace dense_hybrid
+diff --git a/ggml/src/split_attention.h b/ggml/src/split_attention.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/split_attention.h
+@@ -0,0 +1,51 @@
++#pragma once
++#include <algorithm>
++#include <vector>
++#include <string>
++#include <cstring>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++namespace split_attention {
++static constexpr int fix=4;
++static bool body=false;
++static int pos=-1, batch=0, layer=0;
++static void begin(ggml_cgraph *g) {
++    body=false;layer=0;batch=0;
++    for(int i=0;i<g->n_nodes;i++){
++        auto *o=g->nodes[i];
++        if(o->op==GGML_OP_MUL_MAT && o->src[0] && std::strstr(o->src[0]->name,"blk.0.attn_qkv.weight")){
++            body=true; batch=(int)ggml_nrows(o->src[1]);break;
++        }
++    }
++    pos=-1;
++    if(body&&batch<=4){
++        for(int i=0;i<g->n_leafs;i++){
++            auto *t=g->leafs[i];
++            if(t->type==GGML_TYPE_I32 && std::strcmp(t->name,"inp_pos")==0 && t->buffer && ggml_backend_buffer_is_host(t->buffer)){
++                std::memcpy(&pos,t->data,sizeof(pos));break;
++            }
++        }
++    }
++}
++static ggml_status send(ggml_backend_t b,ggml_cgraph *g,int i,int e){
++    if(i==e)return GGML_STATUS_SUCCESS;
++    auto v=ggml_graph_view(g,i,e);return ggml_backend_graph_compute_async(b,&v);
++}
++#include "attn.inc"
++static ggml_status submit(ggml_backend_t b,ggml_cgraph *g){
++    int beginIndex=0;
++    for(int i=0;i<g->n_nodes;i++){
++        auto *o=g->nodes[i];
++        if(std::strncmp(o->name,"attn_norm-",10)==0)layer=std::atoi(o->name+10);
++        if(int width=select_width(o)){
++            auto ec=send(b,g,beginIndex,i);
++            if(ec!=GGML_STATUS_SUCCESS)return ec;
++            ec=single_attention(b,g,i,width);
++            if(ec!=GGML_STATUS_SUCCESS)return ec;
++            beginIndex=i+1;
++        }
++    }
++    return send(b,g,beginIndex,g->n_nodes);
++}
++} // namespace split_attention
+diff --git a/ggml/src/v4_compact.h b/ggml/src/v4_compact.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/v4_compact.h
+@@ -0,0 +1,240 @@
++#pragma once
++#include <memory>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++// Private to the b12167 single-sequence scheduler, explicitly enabled by
++// DENSE_COMPACT_FFN. Compact model tensors are logical full matrices. Only
++// pack(), restore(), bind(), and the checked CPU fallback access their bytes.
++namespace compact_ffn {
++using copy2d_t = int (WINAPI *)(void *,size_t,const void *,size_t,size_t,size_t,int);
++inline void copy_rows(void * dst,size_t pitch,const void * src,size_t stride,size_t n,size_t rows,int kind) {
++    static const auto dll=GetModuleHandleW(L"cudart64_12.dll");
++    static const auto copy=(copy2d_t)GetProcAddress(dll,"cudaMemcpy2D");
++    using sync_t=int (WINAPI *)(void *);
++    static const auto sync=(sync_t)GetProcAddress(dll,"cudaStreamSynchronize");
++    GGML_ASSERT(copy && sync && copy(dst,pitch,src,stride,n,rows,kind)==0 && sync(nullptr)==0);
++}
++struct part {
++    size_t rows, left, right, host_off, device_off;
++    bool ready=false;
++    size_t bytes() const {return rows*(left+right);}
++};
++struct store {
++    std::unordered_map<const ggml_tensor *,part> parts;
++    ggml_backend_buffer_t host=nullptr, device=nullptr, scratch=nullptr;
++    size_t loaded=0;
++    ~store() {ggml_backend_buffer_free(scratch);ggml_backend_buffer_free(device);ggml_backend_buffer_free(host);}
++    // Very short prompt batches can be placed on the CPU by b12167, e.g.
++    // Qwen's final four positions. Reuse one pinned split, not all layers.
++    char * reserve(size_t bytes) {
++        if (!scratch || ggml_backend_buffer_get_size(scratch)<bytes) {
++            ggml_backend_buffer_free(scratch);
++            scratch=ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(host),bytes);
++            GGML_ASSERT(scratch && ggml_backend_buffer_is_host(scratch));
++            ggml_backend_buffer_set_usage(scratch,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            std::fprintf(stderr,"compact CPU scratch bytes=%zu type=%s\n",bytes,ggml_backend_buffer_name(scratch));
++        }
++        return (char*)ggml_backend_buffer_get_base(scratch);
++    }
++    char * first(const part & p) const {return (char *)ggml_backend_buffer_get_base(host)+p.host_off;}
++    char * second(const part & p) const {return (char *)ggml_backend_buffer_get_base(device)+p.device_off;}
++    void read(const part & p,char * dst) const {
++        GGML_ASSERT(p.ready);
++        const size_t pitch=p.left+p.right;
++        {dense_v4::scope t(dense_v4::CPU_COPYPART,p.left*p.rows);
++         for (size_t i=0;i<p.rows;++i) std::memcpy(dst+pitch*i,first(p)+p.left*i,p.left);}
++        dense_v4::scope t(dense_v4::GPU_COPYPART,p.right*p.rows);
++        copy_rows(dst+p.left,pitch,second(p),p.right,p.right,p.rows,2);
++    }
++};
++inline void release(ggml_backend_buffer_t b) {delete (store *)b->context;}
++inline store * lookup(ggml_backend_buffer_t b) {
++    return b && b->iface.free_buffer==release ? (store *)b->context : nullptr;
++}
++inline store * find(const ggml_tensor * t) {
++    auto * s=t ? lookup(t->buffer) : nullptr;
++    return s && s->parts.count(t) ? s : nullptr;
++}
++inline void * base(ggml_backend_buffer_t b) {return ggml_backend_buffer_get_base(lookup(b)->host);}
++inline void clear(ggml_backend_buffer_t b,uint8_t value) {
++    auto * s=lookup(b);
++    GGML_ASSERT(s && s->loaded==0);
++    ggml_backend_buffer_clear(s->host,value);
++    ggml_backend_buffer_clear(s->device,value);
++}
++inline void get(ggml_backend_buffer_t b,const ggml_tensor * t,void * out,size_t off,size_t n) {
++    auto * s=lookup(b);
++    const auto & p=s->parts.at(t);
++    GGML_ASSERT(off<=p.bytes() && n<=p.bytes()-off);
++    if (n==p.bytes()) {s->read(p,(char*)out);return;}
++    std::vector<char> tmp(p.bytes());
++    s->read(p,tmp.data());std::memcpy(out,tmp.data()+off,n);
++}
++inline void pack(ggml_backend_buffer_t b,ggml_tensor * t,const void * src,size_t off,size_t n) {
++    auto * s=lookup(b);
++    auto & p=s->parts.at(t);
++    GGML_ASSERT(!off && !p.ready && n==p.bytes() && ggml_nbytes(t)==n);
++    const size_t pitch=p.left+p.right;
++    const char * raw=(const char *)src;
++    bool direct=std::getenv("DENSE_V4_DIRECT")!=nullptr && p.rows>1;
++    std::unique_ptr<char[]> suffix(!direct && p.rows>1 ? new char[p.rows*p.right] : nullptr);
++    for (size_t i=0;i<p.rows;++i) {
++        std::memcpy(s->first(p)+i*p.left,raw+i*pitch,p.left);
++        if (suffix) std::memcpy(suffix.get()+i*p.right,raw+i*pitch+p.left,p.right);
++    }
++    const size_t gpu_bytes=p.rows*p.right;
++    if(direct)copy_rows(s->second(p),p.right,raw+p.left,pitch,p.right,p.rows,1);
++    else copy_rows(s->second(p),gpu_bytes,suffix ? suffix.get() : raw+p.left,gpu_bytes,gpu_bytes,1,1);
++    p.ready=true;
++    if (std::getenv("DENSE_COMPACT_VERIFY")) {
++        std::vector<char> got(n);s->read(p,got.data());
++        GGML_ASSERT(std::memcmp(got.data(),src,n)==0);
++        std::fprintf(stderr,"compact verified load %s bytes=%zu\n",t->name,n);
++    }
++    if (++s->loaded==s->parts.size()) std::fprintf(stderr,"compact loaded=%zu\n",s->loaded);
++}
++inline int role(const ggml_tensor * t,int & layer) {
++    if (!t || std::sscanf(t->name,"blk.%d.",&layer)!=1 || layer<0) return -1;
++    const auto stem="blk."+std::to_string(layer)+".ffn_";
++    int j=0;
++    for (auto k:{"gate.weight","up.weight","down.weight"}) {
++        if (stem+k==t->name) return j;
++        ++j;
++    }
++    return -1;
++}
++inline bool select(ggml_backend_buffer_type_t bt,ggml_tensor ** ts,int count) {
++    if (!std::getenv("DENSE_COMPACT_FFN") || !std::getenv("DENSE_CHANNEL_BLOCKS") ||
++            count<3 || !bt->device || std::strcmp(ggml_backend_buft_name(bt),"CUDA_Host")) return false;
++    for(int i=0;i<count;++i) {
++        int layer=-1;
++        if (role(ts[i],layer)>=0 && !ts[i]->data && !ts[i]->view_src) {
++            const char * w=std::getenv("DENSE_CHANNEL_BLOCKS");
++            while (layer-- > 0 && w) {w=std::strchr(w,','); if(w)++w;}
++            if(w && std::atoi(w)>0) return true;
++        }
++    }
++    return false;
++}
++inline ggml_backend_buffer_t allocate(ggml_backend_buffer_type_t bt,ggml_tensor ** ts,int count) {
++    std::vector<int> widths;
++    const char * str=std::getenv("DENSE_CHANNEL_BLOCKS");
++    while (*str) {
++        char * end=nullptr;
++        long value=std::strtol(str,&end,10);
++        GGML_ASSERT(end!=str && value>=0 && value<=65535 && (!*end || *end==','));
++        widths.push_back(int(value)*256); str=*end ? end+1 : end;
++    }
++    std::vector<ggml_tensor *> ordinary;
++    std::unique_ptr<store> s(new store());
++    std::vector<int> masks(widths.size());
++    auto gpu=ggml_backend_dev_buffer_type(bt->device);
++    GGML_ASSERT(gpu && !std::strcmp(ggml_backend_buft_name(gpu),"CUDA0"));
++    const size_t ha=ggml_backend_buft_get_alignment(bt),ga=ggml_backend_buft_get_alignment(gpu);
++    size_t host_n=0,device_n=0,total=0;
++    for (int i=0;i<count;++i) {
++        auto * t=ts[i];
++        int layer=-1;
++        int k=role(t,layer);
++        if (k<0 || size_t(layer)>=widths.size() || !widths[layer]) {ordinary.push_back(t);continue;}
++        GGML_ASSERT(!t->data && !t->buffer && !t->view_src && ggml_is_contiguous(t) && ggml_n_dims(t)==2);
++        GGML_ASSERT(t->type==GGML_TYPE_Q4_K || t->type==GGML_TYPE_Q6_K);
++        GGML_ASSERT(!(masks[layer]&(1<<k)));masks[layer]|=1<<k;
++        const auto width=widths[layer];
++        const size_t rows=k==2 ? t->ne[1] : 1;
++        const size_t pitch=ggml_nbytes(t)/rows;
++        const size_t left=k==2 ? ggml_row_size(t->type,width) : t->nb[1]*width;
++        GGML_ASSERT(left && left<pitch && width%ggml_blck_size(t->type)==0);
++        const size_t right=pitch-left;
++        s->parts.emplace(t,part{rows,left,right,host_n,device_n});
++        host_n+=GGML_PAD(left*rows,ha);device_n+=GGML_PAD(right*rows,ga);total+=ggml_nbytes(t);
++    }
++    for(size_t i=0;i<widths.size();++i) GGML_ASSERT(masks[i]==(widths[i]?7:0));
++    GGML_ASSERT(!s->parts.empty() && host_n<=ggml_backend_buft_get_max_size(bt));
++    s->host=ggml_backend_buft_alloc_buffer(bt,host_n);
++    s->device=ggml_backend_buft_alloc_buffer(gpu,device_n);
++    if (!s->host || !s->device || ggml_backend_buffer_get_type(s->host)!=bt) {
++        std::fprintf(stderr,"compact failed to allocate host=%zu device=%zu (pinned CPU required)\n",host_n,device_n);
++        return nullptr;
++    }
++    ggml_backend_buffer_set_usage(s->device,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    ggml_backend_buffer_set_usage(s->host,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    ggml_backend_buffer_i iface={};
++    iface.free_buffer=release;iface.get_base=base;iface.set_tensor=pack;iface.get_tensor=get;iface.clear=clear;
++    auto * packed=ggml_backend_buffer_init(bt,iface,s.get(),host_n);
++    for(int i=0;i<count;++i) {
++        auto * t=ts[i];auto pos=s->parts.find(t); if(pos==s->parts.end())continue;
++        t->buffer=packed;t->data=s->first(pos->second);
++    }
++    std::fprintf(stderr,"compact plan matrices=%zu logical=%zu host=%zu device=%zu\n",s->parts.size(),total,host_n,device_n);
++    s.release();
++    if (ordinary.empty()) return packed;
++    auto * whole=ggml_backend_buft_alloc_buffer_n(bt,ordinary.data(),int(ordinary.size()));
++    if (!whole) {ggml_backend_buffer_free(packed);return nullptr;}
++    ggml_backend_buffer_t parts[]={whole,packed};
++    return ggml_backend_multi_buffer_alloc_buffer(parts,2);
++}
++inline void bind(ggml_tensor * branch,ggml_tensor * original,bool cpu) {
++    auto * s=find(original);GGML_ASSERT(s);
++    const auto & p=s->parts.at(original);
++    GGML_ASSERT(p.ready && ggml_nbytes(branch)==p.rows*(cpu?p.left:p.right));
++    branch->data=cpu?s->first(p):s->second(p);
++    branch->buffer=cpu?s->host:s->device;
++}
++inline bool restore(const ggml_tensor * src,ggml_tensor * dst) {
++    auto * s=find(src); if(!s)return false;
++    const auto & p=s->parts.at(src);
++    GGML_ASSERT(p.ready && p.bytes()==ggml_nbytes(dst) && ggml_are_same_shape(src,dst) &&
++                src->type==dst->type && ggml_is_contiguous(dst) && dst->buffer &&
++                ggml_backend_buffer_get_type(dst->buffer)==ggml_backend_buffer_get_type(s->device));
++    const size_t pitch=p.left+p.right;
++    {dense_v4::scope t(dense_v4::GPU_PREFIX,p.rows*p.left);copy_rows(dst->data,pitch,s->first(p),p.left,p.left,p.rows,1);}
++    {dense_v4::scope t(dense_v4::GPU_SUFFIX,p.rows*p.right);copy_rows((char*)dst->data+p.left,pitch,s->second(p),p.right,p.right,p.rows,3);}
++    if(std::getenv("DENSE_COMPACT_VERIFY")) {
++        std::vector<char> expected(p.bytes()),actual(p.bytes());
++        s->read(p,expected.data());ggml_backend_tensor_get(dst,actual.data(),0,p.bytes());
++        GGML_ASSERT(std::memcmp(expected.data(),actual.data(),p.bytes())==0);
++        std::fprintf(stderr,"compact verified prefill %s bytes=%zu\n",src->name,p.bytes());
++    }
++    return true;
++}
++// Unrecognised CPU graphs must never see a compact pointer as a full matrix.
++// Restrict the fallback to a single synchronous split. No model mutation.
++struct materialized {
++    struct item { ggml_tensor copy; size_t offset; };
++    std::unordered_map<ggml_tensor *,item> tmp;
++    std::vector<std::pair<ggml_tensor **,ggml_tensor *>> edges;
++    explicit materialized(ggml_cgraph & graph) {
++        store * owner=nullptr;
++        size_t bytes=0;
++        for(int i=0;i<graph.n_nodes;++i) for(auto & src:graph.nodes[i]->src) {
++            auto * s=find(src);if(!s)continue;
++            GGML_ASSERT(!owner || owner==s);owner=s;
++            if(!tmp.count(src)) {
++                tmp.emplace(src,item{*src,bytes});
++                bytes+=GGML_PAD(ggml_nbytes(src),ggml_backend_buffer_get_alignment(s->host));
++            }
++            edges.emplace_back(&src,src);
++        }
++        if(!owner)return;
++        dense_v4::scope time(dense_v4::CPU_REBUILD,bytes);
++        if(dense_v4::profile())dense_v4::stats.restored+=int(tmp.size());
++        char * arena=owner->reserve(bytes);
++        for(auto & it:tmp) {
++            auto * src=it.first;auto & x=it.second;
++            x.copy.data=arena+x.offset;x.copy.buffer=owner->scratch;
++            owner->read(owner->parts.at(src),arena+x.offset);
++            if(std::getenv("DENSE_COMPACT_VERIFY")) {
++                std::vector<char> ref(ggml_nbytes(src));
++                owner->read(owner->parts.at(src),ref.data());
++                GGML_ASSERT(std::memcmp(ref.data(),x.copy.data,ref.size())==0);
++                std::fprintf(stderr,"compact verified CPU %s bytes=%zu\n",src->name,ref.size());
++            }
++        }
++        for(auto & e:edges)*e.first=&tmp.at(e.second).copy;
++    }
++    ~materialized(){for(auto & e:edges)*e.first=e.second;}
++};
++}
+diff --git a/ggml/src/v4_prefetch.h b/ggml/src/v4_prefetch.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/v4_prefetch.h
+@@ -0,0 +1,313 @@
++#pragma once
++#include <string>
++// Included in the pinned ggml-backend.cpp before its compute_splits function.
++// H2D transfers use a dedicated CUDA stream. A CUDA event on each destination
++// window is waited on by ggml's compute stream before it can read that weight.
++namespace dense_dma_prefetch {
++
++inline bool row4() {static bool value=std::getenv("DENSE_V4_ROW4")!=nullptr;return value;}
++struct layer_work {
++    int layer, split;
++    ggml_tensor * weight;
++    ggml_tensor * source;
++    ggml_tensor * gate;
++    ggml_tensor * up;
++};
++
++inline bool disjoint(const ggml_tensor * a, const ggml_tensor * b) {
++    const auto first = reinterpret_cast<uintptr_t>(a->data), second = reinterpret_cast<uintptr_t>(b->data);
++    return first <= second ? second-first >= ggml_nbytes(a) : first-second >= ggml_nbytes(b);
++}
++
++inline bool inspect(ggml_backend_sched_t sched, int id, int layer, layer_work & result) {
++    auto & split = sched->splits[id];
++    auto & graph = split.graph;
++    if (!split.dense_channel_private_uses || split.backend_id != 1 || split.n_inputs != 1 || graph.n_nodes != 4) {
++        return false;
++    }
++    auto * gpu = sched->backends[0];
++    auto * source = split.inputs[0];
++    if (!source || !source->data || !source->buffer || source->type != GGML_TYPE_F32 || !ggml_is_contiguous(source) ||
++        (!row4() || source->ne[1]<2 || source->ne[1]>4 || ggml_nrows(source)!=source->ne[1]) && ggml_nrows(source)!=1 || ggml_backend_sched_get_tensor_backend(sched,source) != gpu ||
++        ggml_backend_buffer_get_type(source->buffer) != ggml_backend_get_default_buffer_type(gpu)) {
++        return false;
++    }
++    auto * activation = graph.nodes[2];
++    auto * output = graph.nodes[3];
++    if (activation->op != GGML_OP_GLU || ggml_get_glu_op(activation) != GGML_GLU_OP_SWIGLU ||
++        activation->op_params[1] != 0 || output->op != GGML_OP_MUL_MAT || output->src[1] != activation ||
++        !ggml_are_same_shape(output,source)) {
++        return false;
++    }
++    auto * gate = activation->src[0];
++    auto * up = activation->src[1];
++    auto valid4=[](ggml_tensor * op) {
++        return row4() && op && op->op==GGML_OP_MUL_MAT && !op->view_src && op->type==GGML_TYPE_F32 &&
++            ggml_nrows(op)==op->ne[1] && op->ne[1]>=2 && op->ne[1]<=4 && ggml_is_contiguous(op) && dense_hybrid::is_weight(op->src[0]) &&
++            !compact_ffn::find(op->src[0]) && ggml_is_quantized(op->src[0]->type) && ggml_is_contiguous(op->src[0]) &&
++            op->src[1] && op->src[1]->type==GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) && ggml_nrows(op->src[1])==op->ne[1] && op->src[1]->ne[1]==op->ne[1];
++    };
++    if (!gate || !up || !((gate == graph.nodes[0] && up == graph.nodes[1]) ||
++        (gate == graph.nodes[1] && up == graph.nodes[0])) ||
++        !(dense_hybrid::independent_pair(gate,up) ||
++          (valid4(gate) && valid4(up) && gate->src[1]==up->src[1] && gate->src[0]!=up->src[0] &&
++            ggml_are_same_shape(gate,up))) || !gate->data || !up->data || !up->buffer ||
++        !up->src[1]->data || up->src[1] != tensor_copy(source,1,sched->cur_copy) ||
++        !ggml_are_same_shape(source,up->src[1]) || !ggml_is_contiguous(up) ||
++        !disjoint(up,gate) || !disjoint(up,up->src[1])) {
++        return false;
++    }
++    auto * weight = up->src[0];
++    auto * down = output->src[0];
++    const auto pinned = ggml_backend_dev_host_buffer_type(gpu->device);
++    const std::string prefix = "blk." + std::to_string(layer);
++    if (!pinned || !down || !weight->data || weight->view_src || !weight->buffer || !ggml_is_contiguous(weight) ||
++        ggml_backend_buffer_get_type(weight->buffer) != pinned || ggml_backend_buffer_get_type(up->buffer) != pinned ||
++        (weight->type != GGML_TYPE_Q4_K && weight->type != GGML_TYPE_Q6_K) ||
++        !dense_hybrid::is_weight(down) || !down->buffer || !ggml_backend_buffer_is_host(down->buffer) ||
++        !ggml_backend_buffer_is_host(gate->src[0]->buffer) || weight->ne[0] != source->ne[0] ||
++        weight->ne[1] != down->ne[0] || weight->ne[0] != down->ne[1] ||
++        prefix + ".ffn_up.weight" != weight->name || prefix + ".ffn_gate.weight" != gate->src[0]->name ||
++        prefix + ".ffn_down.weight" != down->name) {
++        return false;
++    }
++    static bool gate_first=std::getenv("DENSE_V4_GATE")!=nullptr;
++    if(gate_first) {
++        if(!ggml_is_contiguous(gate) || !disjoint(gate,up->src[1]) ||
++           ggml_backend_buffer_get_type(gate->buffer)!=pinned ||
++           ggml_backend_buffer_get_type(gate->src[0]->buffer)!=pinned ||
++           weight->type!=gate->src[0]->type || !ggml_are_same_shape(weight,gate->src[0])) return false;
++        std::swap(up,gate); weight=up->src[0];
++    }
++    result = {layer,id,weight,source,gate,up};
++    return true;
++}
++
++struct cuda_api {
++    HMODULE runtime = GetModuleHandleW(L"cudart64_12.dll");
++    using create_t = int (WINAPI *)(void **,unsigned);
++    using stream_t = int (WINAPI *)(void *);
++    using copy_t = int (WINAPI *)(void *,const void *,size_t,int,void *);
++    using record_t = int (WINAPI *)(void *,void *);
++    create_t create = nullptr;
++    stream_t sync = nullptr, destroy = nullptr;
++    copy_t copy = nullptr;
++    record_t record = nullptr;
++    cuda_api() {
++        if (!runtime) return;
++        create = (create_t)GetProcAddress(runtime,"cudaStreamCreateWithFlags");
++        sync = (stream_t)GetProcAddress(runtime,"cudaStreamSynchronize");
++        destroy = (stream_t)GetProcAddress(runtime,"cudaStreamDestroy");
++        copy = (copy_t)GetProcAddress(runtime,"cudaMemcpyAsync");
++        record = (record_t)GetProcAddress(runtime,"cudaEventRecord");
++    }
++};
++
++struct window {
++    ggml_context * ctx = nullptr;
++    ggml_tensor * weight = nullptr, * activation = nullptr, * result = nullptr;
++    ggml_cgraph * graph = nullptr;
++    ggml_cgraph * graph4[5]{};
++    ggml_tensor * activation4[5]{}, * result4[5]{};
++    ggml_backend_buffer_t buffer = nullptr;
++    ggml_backend_event_t ready = nullptr;
++    size_t bytes = 0;
++
++    bool describe(ggml_backend_t gpu, const layer_work & layer) {
++        ctx = ggml_init({65536,nullptr,true});
++        if (!ctx) return false;
++        weight = ggml_dup_tensor(ctx,layer.weight);
++        activation = ggml_new_tensor_1d(ctx,GGML_TYPE_F32,layer.source->ne[0]);
++        if(row4()) for(int r=2;r<=4;++r) {
++            activation4[r]=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,layer.source->ne[0],r);
++            result4[r]=ggml_mul_mat(ctx,weight,activation4[r]);
++            graph4[r]=ggml_new_graph_custom(ctx,16,false);
++            ggml_build_forward_expand(graph4[r],result4[r]);
++        }
++        result = ggml_mul_mat(ctx,weight,activation);
++        graph = ggml_new_graph_custom(ctx,16,false);
++        ggml_build_forward_expand(graph,result);
++        bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx,ggml_backend_get_default_buffer_type(gpu));
++        ready = ggml_backend_event_new(gpu->device);
++        return bytes && ready;
++    }
++    bool matches(const layer_work & layer) const {
++        auto r=layer.source->ne[1]; if (r>=2 && r<=4 && graph4[r])
++            return ggml_are_same_shape(weight,layer.weight) && weight->type==layer.weight->type &&
++                ggml_are_same_shape(activation4[r],layer.source) && ggml_are_same_shape(result4[r],layer.up);
++        return ggml_are_same_shape(weight,layer.weight) && weight->type == layer.weight->type &&
++               ggml_are_same_shape(activation,layer.source) && ggml_are_same_shape(result,layer.up);
++    }
++    ~window() {
++        ggml_backend_event_free(ready);
++        ggml_backend_buffer_free(buffer);
++        if (ctx) ggml_free(ctx);
++    }
++};
++
++struct storage {
++    cuda_api api;
++    void * stream = nullptr;
++    window slots[2];
++    std::unordered_set<int> seen;
++    bool success = false;
++    bool init(ggml_backend_t gpu, const layer_work & first, size_t budget) {
++        if (!api.copy || !api.create || !api.sync || !api.destroy || !api.record ||
++            !gpu->iface.event_wait || !gpu->iface.get_tensor_async) return false;
++        if (!slots[0].describe(gpu,first) || !slots[1].describe(gpu,first)) return false;
++        if (slots[0].bytes + slots[1].bytes > budget) return false;
++        if (api.create(&stream,1) != 0) return false;  // cudaStreamNonBlocking
++        for (auto & slot : slots) {
++            slot.buffer = ggml_backend_alloc_ctx_tensors(slot.ctx,gpu);
++            if (!slot.buffer) return false;
++            slot.bytes = ggml_backend_buffer_get_size(slot.buffer);
++        }
++        if (slots[0].bytes + slots[1].bytes > budget) return false;
++        std::fprintf(stderr,"prefetch GPU windows=%zu,%zu cap=%zu payload=%zu\n",
++            slots[0].bytes,slots[1].bytes,budget,ggml_nbytes(first.weight));
++        success = true;
++        return true;
++    }
++    ~storage() {
++        if (stream) { api.sync(stream); api.destroy(stream); }
++    }
++};
++
++inline int prefix_length() {
++    const char * widths = std::getenv("DENSE_CHANNEL_BLOCKS");
++    int count = 0;
++    while (widths && *widths == '0' && (widths[1] == ',' || widths[1] == 0)) {
++        ++count;
++        if (count > 4096 || widths[1] == 0) break;
++        widths += 2;
++    }
++    const char * cap = std::getenv("DENSE_UP_LAYER_LIMIT");
++    if (cap) {
++        char * end = nullptr;
++        long limit = std::strtol(cap, &end, 10);
++        if (*end || limit <= 0 || limit > 4096) return 0;
++        if (limit < count) count = int(limit);
++    }
++    return count;
++}
++
++// Lifetime is exactly one invocation of compute_splits. Never speculate into
++// another token or request. Scratch persists but no queued weight identity does.
++struct pass {
++    storage * buffers = nullptr;
++    std::vector<layer_work> work;
++    size_t cursor = 0;
++    bool ahead=std::getenv("DENSE_V4_AHEAD")!=nullptr;
++    const ggml_tensor * queued[2] = {nullptr,nullptr};
++
++    pass(ggml_backend_sched_t sched, storage *& owner) {
++        const char * cap = std::getenv("DENSE_UP_PREFETCH_MIB");
++        if (!cap || !std::getenv("DENSE_STREAM_UP") || sched->callback_eval ||
++            sched->n_copies != 1 || sched->n_backends != 2 || !dense_hybrid::is_cuda(sched->backends[0])) return;
++        char * end = nullptr;
++        const long mib = std::strtol(cap,&end,10);
++        if (*end || mib <= 0 || mib > 1024) return;
++        static const auto wanted=[] {
++            std::vector<int> ids;
++            auto * str=std::getenv("DENSE_CHANNEL_BLOCKS");
++            int k=0;
++            while(str && *str) {
++                if(std::atoi(str)==0)ids.push_back(k);
++                ++k;
++                str=std::strchr(str,',');
++                if(str)++str;
++            }
++            if(const char * cap=std::getenv("DENSE_UP_LAYER_LIMIT")) {
++                int n=std::atoi(cap);
++                if(n>0 && size_t(n)<ids.size())ids.resize(n);
++            }
++            return ids;
++        }();
++        const int prefix=int(wanted.size());
++        if (!prefix) return;
++        for (int id=0; id<sched->n_splits && int(work.size())<prefix; ++id) {
++            layer_work candidate{};
++            if (inspect(sched,id,wanted[work.size()],candidate)) work.push_back(candidate);
++        }
++        if (work.empty()) return;
++        if (!owner) {
++            owner = new storage();
++            if (!owner->init(sched->backends[0],work.front(),size_t(mib)<<20)) {
++                std::fprintf(stderr,"prefetch disabled during two-window initialization\n");
++                // Retain only a negative result. Partially allocated buffers go away.
++                delete owner;
++                owner = new storage();
++            }
++        }
++        if (!owner->success) return;
++        for (const auto & layer : work) if (!owner->slots[0].matches(layer)) return;
++        buffers = owner;
++        enqueue(0);
++        if(ahead && work.size()>1)enqueue(1);
++    }
++    // All future reads use immutable, named graph weights from this exact pass.
++    // A slot can be reused only after run() synchronized its previous compute.
++    void enqueue(size_t index) {
++        auto & layer = work[index];
++        auto & slot = buffers->slots[index%2];
++        GGML_ASSERT(!queued[index%2]);
++        GGML_ASSERT(buffers->api.copy(slot.weight->data,layer.weight->data,ggml_nbytes(layer.weight),1,buffers->stream)==0);
++        GGML_ASSERT(buffers->api.record(slot.ready->context,buffers->stream)==0);
++        queued[index%2] = layer.weight;
++    }
++    bool run(ggml_backend_sched_t sched,int id,unsigned step) {
++        if (!buffers || cursor == work.size() || work[cursor].split != id) return false;
++        const auto & layer = work[cursor];
++        auto & split = sched->splits[id];
++        auto * cpu = sched->backends[1];
++        auto * gpu = sched->backends[0];
++        auto & slot = buffers->slots[cursor%2];
++        GGML_ASSERT(queued[cursor%2] == layer.weight);
++        // The earlier lookahead examined the allocated graph itself. Recheck
++        // identity before consuming the window and doing any in-place writes.
++        layer_work now{};
++        if (!inspect(sched,id,layer.layer,now) || now.weight != layer.weight ||
++            now.source != layer.source || now.up != layer.up || now.gate != layer.gate) {
++            cursor = work.size();
++            return false;
++        }
++        ggml_backend_event_wait(gpu,slot.ready);
++        auto r=layer.source->ne[1]; GGML_ASSERT(r>0 && r<=4);const bool multiple=r!=1;
++        auto * x=multiple?slot.activation4[r]:slot.activation;
++        auto * product=multiple?slot.result4[r]:slot.result;
++        GGML_ASSERT(x && product && ggml_are_same_shape(product,layer.up));
++        x->data=layer.source->data;
++        x->buffer=layer.source->buffer;
++        GGML_ASSERT(ggml_backend_graph_compute_async(gpu,multiple?slot.graph4[r]:slot.graph)==GGML_STATUS_SUCCESS);
++        ggml_backend_tensor_get_async(gpu,product,layer.up->data,0,ggml_nbytes(product));
++        if (!ahead && cursor + 1 < work.size()) enqueue(cursor + 1);
++        const int gate_index = split.graph.nodes[0] == layer.gate ? 0 : 1;
++        auto gate_graph = ggml_graph_view(&split.graph,gate_index,gate_index+1);
++        auto tail_graph = ggml_graph_view(&split.graph,2,4);
++        {
++            dense_hybrid::observation measure(step,id,"CPU","compute",0,layer.gate->name);
++            dense_v4::scope t(dense_v4::PREFIX_GATE);
++            GGML_ASSERT(fuse15::execute(cpu,&gate_graph,int(r)) == GGML_STATUS_SUCCESS);
++        }
++        {dense_v4::scope t(dense_v4::PREFIX_JOIN);ggml_backend_synchronize(gpu);}
++        if(dense_v4::profile())++dense_v4::stats.streamed;
++        queued[cursor%2]=nullptr;
++        if(ahead && cursor+2<work.size())enqueue(cursor+2);
++        {
++            dense_hybrid::observation measure(step,id,"CPU","compute",0,split.graph.nodes[3]->name);
++            dense_v4::scope t(dense_v4::PREFIX_END);
++            GGML_ASSERT(fuse15::execute(cpu,&tail_graph,int(r)) == GGML_STATUS_SUCCESS);
++        }
++        if (buffers->seen.insert(layer.layer).second) {
++            std::fprintf(stderr,"stream_up layer=%d bytes=%zu method=two-window\n",layer.layer,ggml_nbytes(layer.weight));
++        }
++        ++cursor;
++        return true;
++    }
++    ~pass() {
++        // Ordinarily all copies finished by the last FFN GPU join. On an early
++        // return or a changed pattern, drain ahead before graph/weights can retire.
++        if (buffers && (queued[0] || queued[1])) GGML_ASSERT(buffers->api.sync(buffers->stream)==0);
++    }
++};
++} // namespace dense_dma_prefetch
+diff --git a/ggml/src/v4_trace.h b/ggml/src/v4_trace.h
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/v4_trace.h
+@@ -0,0 +1,67 @@
++#pragma once
++// Per-thread diagnostic counters. The normal path does not synchronize for timing.
++namespace dense_v4 {
++inline bool profile() {
++    static bool on=std::getenv("DENSE_V4_STATS")!=nullptr;
++    return on;
++}
++inline bool option(const char * name) {
++    static const char * path=std::getenv("DENSE_V4_TAIL");
++    return path && !std::strcmp(path,name);
++}
++inline bool split_small() {static bool value=option("split");return value;}
++inline bool offload(const ggml_tensor * op,const ggml_tensor * weight,bool packed) {
++    if (op->op!=GGML_OP_MUL_MAT || op->src[0]!=weight || op->ne[1]!=4 ||
++        ggml_nrows(op)!=4 || !std::getenv("DENSE_COMPACT_FFN")) return false;
++    if (!std::strstr(weight->name,".ffn_")) return false;
++    return option("fullgpu") || (option("resident") && packed);
++}
++enum cost { CPU_REBUILD, CPU_MATMUL, GPU_PREFIX, GPU_SUFFIX, PREFIX_GATE, PREFIX_JOIN, PREFIX_END,
++            SPLIT_HOST, SPLIT_JOIN, CPU_COPYPART, GPU_COPYPART, OTHER, COUNT };
++struct counters {
++    int rows=0, streamed=0, sliced=0, restored=0;
++    int64_t begin=0, ns[COUNT]={};
++    size_t bytes[COUNT]={};
++};
++inline thread_local counters stats;
++struct scope {
++    cost tag;
++    int64_t begin;
++    scope(cost c,size_t bytes=0) : tag(c),begin(profile()?dense_hybrid::timestamp_ns():0) {
++        if(begin) stats.bytes[c]+=bytes;
++    }
++    ~scope(){if(begin)stats.ns[tag]+=dense_hybrid::timestamp_ns()-begin;}
++};
++struct graph {
++    graph(const ggml_cgraph * g) {
++        if(!profile())return;
++        stats=counters{};
++        for(int i=0;i<g->n_leafs;++i) {
++            const auto * t=g->leafs[i];
++            if(!std::strcmp(t->name,"inp_tokens")) stats.rows=int(t->ne[0]);
++        }
++        stats.begin=dense_hybrid::timestamp_ns();
++    }
++    ~graph() {
++        if(!profile())return;
++        auto & c=stats;
++        auto end=dense_hybrid::timestamp_ns();
++        std::fprintf(stderr,"v4graph n=%d begin=%lld end=%lld stream=%d split=%d restored=%d",c.rows,c.begin,end,c.streamed,c.sliced,c.restored);
++        const char * labels[]={"rebuild","cpu","h2d","d2d","gate","upwait","down","partial","join","hostcopy","d2h","other"};
++        for(int i=0;i<COUNT;++i)std::fprintf(stderr," %s=%lld %s_B=%zu",labels[i],c.ns[i],labels[i],c.bytes[i]);
++        std::fprintf(stderr,"\n");
++    }
++};
++struct state_read {
++    int64_t start=0;
++    size_t n=0;
++    state_read(const size_t * sizes,size_t count) {
++        if(!profile())return;
++        for(size_t i=0;i<count;i++)n+=sizes[i];
++        start=dense_hybrid::timestamp_ns();
++    }
++    ~state_read(){
++        if(start)std::fprintf(stderr,"v4read begin=%lld end=%lld bytes=%zu\n",start,dense_hybrid::timestamp_ns(),n);
++    }
++};
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -257,6 +257,8 @@
+ };
+ 
+ struct server_slot {
++    mutable std::vector<llama_token> ui_pending_ids;
++    size_t ui_retained = 0;
+     int id;
+ 
+     llama_context * ctx_tgt = nullptr;
+@@ -2150,6 +2152,7 @@
+ 
+         // check if there is incomplete UTF-8 character at the end
+         bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
++        slot.ui_pending_ids.push_back(result.tok);
+ 
+         // search stop word and delete it
+         if (!incomplete) {
+@@ -2365,7 +2368,10 @@
+             res->is_begin = true;
+         } else {
+             res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
+-            res->tokens.assign(1, tkn.tok);
++            if (!is_progress && !slot.ui_pending_ids.empty()) {
++                res->tokens.assign(slot.ui_pending_ids.begin(), slot.ui_pending_ids.end());
++                slot.ui_pending_ids.clear();
++            } else { res->tokens.assign(1, tkn.tok); }
+         }
+ 
+         res->n_decoded             = slot.stats.n_gen;
+@@ -4869,7 +4875,7 @@
+ 
+                 GGML_ASSERT(slot.task->need_sampling());
+ 
+-                // prompt evaluated for next-token prediction
++                slot.ui_pending_ids.clear(); // no cross-task UTF-8 fragments
+                 slot.state = SLOT_STATE_GENERATING;
+ 
+                 if (slot.can_speculate()) {
+@@ -5013,7 +5019,29 @@
+                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                 }
+ 
+-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                size_t retained = accepted.size()-1;
++                const auto & words=slot.task->params.antiprompt;
++                std::string pending;
++                if(!words.empty())pending=slot.generated.text.substr(std::min(slot.n_sent_text,slot.generated.text.size()));
++                for(size_t j=0;j<retained;++j){
++                    auto tok=accepted[j];
++                    bool stop=llama_vocab_is_eog(vocab,tok);
++                    if(!words.empty()&&!stop){
++                        auto part=common_token_to_piece(slot.ctx_tgt,tok,accept_special_token(slot,tok));
++                        pending+=part;
++                        if(validate_utf8(pending)==pending.size()){
++                            for(const auto&word:words){
++                                size_t span=word.size()+part.size();
++                                if(pending.find(word,pending.size()>span?pending.size()-span:0)!=std::string::npos){
++                                    stop=true;break;
++                                }
++                            }
++                        }
++                    }
++                    if(stop){retained=j;break;}
++                }
++                common_speculative_accept(spec.get(), slot.id, retained);
++                slot.ui_retained = retained;
+ 
+                 slot.spec_draft = std::move(accepted);
+             }
+@@ -5024,6 +5052,7 @@
+             if (slot.spec_is_replay && n_accepted > 0) {
+                 n_accepted--;
+             }
++            if (slot.spec_is_replay) slot.ui_retained = ids.size()-1;
+             slot.spec_is_replay = false;
+ 
+             slot.stats.update_gen_last();
+@@ -5042,7 +5071,7 @@
+ 
+             // add accepted tokens to the prompt
+             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+-            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
++            slot.prompt.tokens.insert({ids.begin(), ids.begin() + slot.ui_retained});
+ 
+             slot.sampled = ids.back(); // last accepted token
+             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+@@ -5860,6 +5889,11 @@
+ 
+     this->post_slots = [this](const server_http_req & req) {
+         auto res = create_response();
++        // Single-slot desktop client. Erase requires no filesystem access.
++        if (params.slot_save_path.empty() && req.get_param("id_slot") == "0" &&
++            req.get_param("action") == "erase") {
++            return handle_slots_erase(req, 0);
++        }
+         if (params.slot_save_path.empty()) {
+             res->error(format_error_response("This server does not support slots action. Start it with `--slot-save-path`", ERROR_TYPE_NOT_SUPPORTED));
+             return res;
