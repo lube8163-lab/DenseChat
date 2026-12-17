@@ -12,7 +12,7 @@ internal sealed partial class Window {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr wnd,int msg,IntPtr w,IntPtr l);
     bool Fits(Control a){return a.Left>=0&&a.Top>=0&&a.Right<=a.Parent.ClientSize.Width&&a.Bottom<=a.Parent.ClientSize.Height;}
     void Snapshot(string file){
-        if((config.Chosen&&(!Fits(choose)||!Fits(fetch)||!Fits(this.file)))||!Fits(send)||!Fits(stop)||!Fits(clear)||!Fits(speed)||!Fits(save)||!Fits(config))throw new InvalidOperationException("layout bounds");
+        if((config.Chosen&&(!Fits(choose)||!Fits(fetch)||!Fits(this.file)))||!Fits(send)||!Fits(stop)||!Fits(clear)||!Fits(speed)||!Fits(modeButton)||!Fits(save)||!Fits(config))throw new InvalidOperationException("layout bounds");
         using(var image=new Bitmap(Width,Height)){
             DrawToBitmap(image,new Rectangle(0,0,Width,Height));
             var pos=transcript.PointToScreen(Point.Empty);
@@ -57,6 +57,11 @@ internal sealed partial class Window {
             showThoughts.Checked=true;
             if(!transcript.Text.Contains("指定された情報")||transcript.RejectedDeletes!=0)throw new InvalidOperationException("thought display");
             showThoughts.Checked=false;
+            context.SelectedIndex=1;modeButton.PerformClick();
+            if(client.Fast||context.Enabled==false)throw new Exception("context changed");
+            context.SelectedIndex=0;modeButton.PerformClick();
+            if(!client.Fast||context.Enabled||transcript.Text!=chat||input.Text!="自己紹介して\r\n")throw new Exception("mode selection");
+            Snapshot(Path.Combine(Platform.Home,"fast.png"));
             ClientSize=new Size(930,616);
             Snapshot(Path.Combine(Platform.Home,"small.png"));
             Scale(new SizeF(1.5f,1.5f));

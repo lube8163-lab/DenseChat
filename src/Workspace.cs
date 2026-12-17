@@ -9,6 +9,8 @@ internal sealed partial class Window {
     readonly Chip send=new Chip("送信",102,"send",true),stop=new Chip("停止",102,"stop",true),
         choose=new Chip("GGUF を選択",142,"",true),fetch=new Chip("モデルを取得",134),
         clear=new Chip("新しい会話",131,"add"),speed=new Chip("速度テスト",128,"speed");
+    readonly Chip modeButton=new Chip("高速（実験）",122);
+    readonly Masthead brand=new Masthead();
     readonly Meter meter=new Meter();
     readonly Timer clock=new Timer{Interval=125};
     readonly ToolTip tips=new ToolTip{AutoPopDelay=12000,ShowAlways=true};
@@ -38,7 +40,14 @@ internal sealed partial class Window {
     void Summary(){
         showThoughts.Visible=bench==null;
         back.Visible=bench!=null;
-        metric.Text=bench!=null?"BENCHMARK    /    CTX 2,048    OUT 192":"TERMINAL    /    CTX "+SizeTokens.ToString("N0")+"    OUT ≤ "+output.Value.ToString("N0");
+        modeButton.Text=modeButton.AccessibleName=client.Fast?"通常に戻す":"高速（実験）";
+        modeButton.Chosen=client.Fast;modeButton.Invalidate();
+        brand.Fast=client.Fast;brand.AccessibleName="Dense Chat   Qwen3.8 27B   Q4_K_M   RTX 5070   MTP "+(client.Fast?"4":"2");brand.Invalidate();
+        metric.ForeColor=client.Fast?Ui.Warn:Ui.Mid;
+        metric.Text=(client.Fast?(client.Compact?"FAST EXP CPU+"+client.Blocks:"FAST EXP"):"NORMAL")+
+            (bench!=null?"  /  BENCH  CTX "+BenchContext.ToString("N0")+"  OUT 192":"  /  CTX "+SizeTokens.ToString("N0")+"  OUT ≤ "+output.Value.ToString("N0"));
+        tips.SetToolTip(metric,client.Mode+"　CTX は文脈枠、OUT は思考と回答の合計上限です。");
+        tips.SetToolTip(modeButton,client.Fast?"通常に戻す。次の送信時に全履歴を処理します。":"実験機能。8 層の FFN を省略するため回答や精度が変わります。");
     }
     void SaveCard(){
         using(var dialog=new SaveFileDialog{Title="会話を含まない計測画像を保存",Filter="PNG 画像|*.png",DefaultExt="png",
@@ -61,7 +70,7 @@ internal sealed partial class Window {
     void Build(){
         SuspendLayout();
         Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        Text="Dense Chat   /   Qwen3.8 27B     ·     0.3.0";
+        Text="Dense Chat   /   Qwen3.8 27B     ·     0.4.0";
         BackColor=Ui.Ground;ForeColor=Ink;Font=new Font(Ui.Sans,10f);AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
         ClientSize=new Size(1100,792);MinimumSize=new Size(922,650);StartPosition=FormStartPosition.CenterScreen;
         grid.Dock=DockStyle.Fill;grid.ColumnCount=1;grid.RowCount=7;grid.Padding=new Padding(23,0,23,8);
@@ -69,7 +78,7 @@ internal sealed partial class Window {
         foreach(int v in new[]{72,108,156,54,-1,92,34})grid.RowStyles.Add(v<0?new RowStyle(SizeType.Percent,100):new RowStyle(SizeType.Absolute,v));
         Controls.Add(grid);
         var top=Grid(-100,139,136,96);
-        top.Controls.Add(new Masthead());top.Controls.Add(clear);top.Controls.Add(speed);top.Controls.Add(config);
+        top.Controls.Add(brand);top.Controls.Add(clear);top.Controls.Add(speed);top.Controls.Add(config);
         grid.Controls.Add(top,0,0);
         drawer=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,BackColor=Ui.Panel,
             Margin=new Padding(0,0,0,12),Padding=new Padding(10,2,10,4)};
@@ -90,14 +99,14 @@ internal sealed partial class Window {
         settings.Controls.Add(Caption("トークン　 ·　履歴は自動で削除しません"));
         drawer.Controls.Add(settings,0,1);grid.Controls.Add(drawer,0,1);
         grid.Controls.Add(meter,0,2);
-        var toolbar=Grid(-100,127,130);toolbar.Padding=new Padding(3,2,0,0);
+        var toolbar=Grid(130,-100,127,130);toolbar.Padding=new Padding(3,2,0,0);
         metric.TextAlign=ContentAlignment.MiddleLeft;metric.Dock=DockStyle.Fill;metric.ForeColor=Ui.Mid;metric.AutoEllipsis=true;metric.Font=smallFont;
         showThoughts.ForeColor=Ui.Mid;showThoughts.Anchor=AnchorStyles.Left;save.Height=32;
         var choice=new Panel{Dock=DockStyle.Fill,Margin=Padding.Empty};
         showThoughts.Location=new Point(7,15);showThoughts.Anchor=AnchorStyles.Top|AnchorStyles.Left;
         back.Height=32;back.Location=new Point(3,9);back.Anchor=AnchorStyles.Top|AnchorStyles.Left;
         choice.Controls.Add(showThoughts);choice.Controls.Add(back);
-        toolbar.Controls.Add(metric);toolbar.Controls.Add(choice);toolbar.Controls.Add(save);grid.Controls.Add(toolbar,0,3);
+        toolbar.Controls.Add(modeButton);toolbar.Controls.Add(metric);toolbar.Controls.Add(choice);toolbar.Controls.Add(save);grid.Controls.Add(toolbar,0,3);
         var box=new Panel{Padding=new Padding(9,15,5,10),Dock=DockStyle.Fill,Margin=Padding.Empty};
         box.Paint+=(o,e)=>Ui.Rule(e.Graphics,Ui.Edge,0,0,box.Width,0);
         transcript.Font=textFont;transcript.BackColor=Ui.Ground;transcript.ForeColor=Ink;transcript.Dock=DockStyle.Fill;

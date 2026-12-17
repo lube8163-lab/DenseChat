@@ -3,3 +3,5 @@ src/speed.txt -text
 patch/*.patch -text
 *.ico binary
 *.png binary
+patch/rank.txt -text
+patch/Apache-2.0.txt -text

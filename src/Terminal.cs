@@ -69,7 +69,7 @@ internal static class Ui {
             g.Restore(before);
         }
     }
-    public static void Brand(Graphics g,float x,float y,float available){
+    public static void Brand(Graphics g,float x,float y,float available,bool fast){
         Rect(g,x,y-15,31,30,7,Mint);
         Icon(g,"prompt",x+11,y,Black);
         Rule(g,Black,x+16,y+5,x+24,y+5,2.1f);
@@ -77,7 +77,7 @@ internal static class Ui {
         Rule(g,Edge,x+169,y-11,x+169,y+11);
         float n=Text(g,"Qwen3.8 27B",x+188,y,15,White,true);
         x+=188+n+16;
-        foreach(string label in new[]{"Q4_K_M","RTX 5070","MTP ×2"}){
+        foreach(string label in new[]{"Q4_K_M","RTX 5070",fast?"MTP ×4":"MTP ×2"}){
             float size=label.Length*7.7f+18;
             if(x+size>available)break;
             Rect(g,x,y-11,size,22,5,Raised);
@@ -96,10 +96,11 @@ internal static class Ui {
     }
 }
 internal sealed class Masthead:Control {
+    public bool Fast;
     public Masthead(){Dock=DockStyle.Fill;Margin=Padding.Empty;DoubleBuffered=true;AccessibleName="Dense Chat   Qwen3.8 27B   Q4_K_M   RTX 5070   MTP 2";}
     protected override void OnPaint(PaintEventArgs e){
         float s=DeviceDpi/96f;
-        Ui.Canvas(e.Graphics,s);Ui.Brand(e.Graphics,0,Height/(2*s),Width/s-6);
+        Ui.Canvas(e.Graphics,s);Ui.Brand(e.Graphics,0,Height/(2*s),Width/s-6,Fast);
     }
 }
 internal sealed class Chip:Button {

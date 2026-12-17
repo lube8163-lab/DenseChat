@@ -20,7 +20,13 @@ internal static class Platform {
     [StructLayout(LayoutKind.Sequential)] struct Memory { public uint size,load; public ulong total,available,tf,af,tv,av,ex; }
     [DllImport("kernel32",SetLastError=true)] static extern bool GlobalMemoryStatusEx(ref Memory x);
     [DllImport("kernel32")] static extern bool IsProcessorFeaturePresent(uint f);
-    public static string SelectGPU() {
+    internal static int CpuBlocks(bool fast,int total,int free){
+        int minimum=fast?11250:11060;
+        if(total<12160||free<minimum)
+            throw new InvalidOperationException(string.Format("{0}は RTX 5070 12 GB、空き VRAM {1:N0} MiB 以上が必要です。現在 {2:N0} MiB。",fast?"高速（実験）":"通常",minimum,free));
+        return !fast||free>=11500?7:free>=11350?10:12;
+    }
+    public static string SelectGPU(bool fast,out int blocks) {
         var m=new Memory(); m.size=(uint)Marshal.SizeOf(m);
         if(!GlobalMemoryStatusEx(ref m)) throw new Win32Exception();
         if(m.available/1048576<15800 || m.total/1048576<31000) throw new Exception("RAM は 32 GiB、空き 15,800 MiB 以上が必要です。現在の空き "+(m.available/1048576)+" MiB");
@@ -34,7 +40,7 @@ internal static class Platform {
                 .Where(x=>x.Length==5 && x[0]=="NVIDIA GeForce RTX 5070").ToList();
             if(g.Count!=1)throw new Exception("RTX 5070（12 GB）を 1 枚識別できる環境が必要です。");
             var a=g[0];
-            if(int.Parse(a[2])<12160||int.Parse(a[3])<11060)throw new Exception("起動には空き VRAM 11,060 MiB 以上が必要です。現在 "+a[3]+" MiB");
+            blocks=CpuBlocks(fast,int.Parse(a[2]),int.Parse(a[3]));
             if(int.Parse(a[4])>=83)throw new Exception("GPU が高温です。冷えてから再試行してください。");
             return a[1];
         }
@@ -86,7 +92,7 @@ internal static class Platform {
         ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
         var req=(HttpWebRequest)WebRequest.Create(uri);
         req.AllowAutoRedirect=false;req.Proxy=null;
-        req.Timeout=30000;req.ReadWriteTimeout=60000;req.UserAgent="DenseChat/0.3.0";
+        req.Timeout=30000;req.ReadWriteTimeout=60000;req.UserAgent="DenseChat/0.4.0";
         return req;
     }
     public static void Fetch(string path,Action<string> progress,CancellationToken ct){

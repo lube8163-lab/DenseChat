@@ -3,6 +3,11 @@ from pathlib import Path
 import json,sys,subprocess,hashlib,os,shutil,re
 here=Path(__file__).resolve().parents[1]
 src,stock,work=map(lambda x:Path(x).resolve(),sys.argv[1:4])
+if not __debug__ or len(sys.argv) not in (4,6):raise SystemExit("python compile.py SRC STOCK OBJ [CUDA_ROOT NVCC_MSVC_ROOT]")
+fast=len(sys.argv)==6
+if fast:
+ cuda,host=[Path(x).resolve() for x in sys.argv[4:]]
+ work=work/'fast'
 work.mkdir(parents=True,exist_ok=True)
 os.chdir(work)
 tree=Path('tree')
@@ -10,7 +15,7 @@ def write(p,s):
  p=Path(p);p.parent.mkdir(parents=True,exist_ok=True);p.write_text(s,'utf8',newline='\n')
 def run(cmd,label):
  with open(label+'.log','wb')as f:
-    try:subprocess.run([str(c)for c in cmd],stdout=f,stderr=subprocess.STDOUT,check=True)
+    try:subprocess.run([str(c)for c in cmd],stdout=f,stderr=subprocess.STDOUT,check=True,env=env2 if label=="cu" else None)
     except Exception:
         f.flush();print(Path(label+'.log').read_bytes().decode('cp932','replace')[-1800:]);raise
 patch=here/'patch'
@@ -19,28 +24,35 @@ for rel in ['include','ggml/include','ggml/src','ggml/src/ggml-cpu','src','commo
  for p in (src/rel).rglob('*') if rel in ('vendor','src','common','tools/mtmd','ggml/include') else (src/rel).glob('*'):
     if p.is_file()and (p.suffix in ['.h','.hpp','.inc','.in','.inl','.cuh']or (rel in ['ggml/src','tools/server']and p.suffix in ['.cpp','.c']) or p.name=='httplib.cpp'):
         q=tree/p.relative_to(src);q.parent.mkdir(exist_ok=True,parents=True);shutil.copyfile(p,q)
-for block in (patch/'dense-b12167.patch').read_text('utf8').split('diff --git ')[1:]:
- lines=block.splitlines(keepends=True);name=lines[0].strip().split(' b/')[1];p=tree/name
- assert name in hashes and p.resolve().is_relative_to(tree.resolve())
- old=(src/name).read_text('utf8')if(src/name).is_file()else''
- digest=lambda s:hashlib.sha256(s.encode()).hexdigest()
- assert digest(old)==hashes[name][0],name
- a=old.splitlines(True);cursor=0;out=[]
- i=next(i for i,l in enumerate(lines)if l.startswith('@@'))
- for line in lines[i:]:
-    if line.startswith('@@'):
-        end=max(0,int(re.match(r'@@ -(\d+)',line)[1])-1)
-        assert end>=cursor
-        out+=a[cursor:end];cursor=end
-    else:
-        assert line[0] in '+- '
-        if line[0]!='+':
-            assert a[cursor]==line[1:],line
-            cursor+=1
-        if line[0]!='-':out.append(line[1:])
- result=''.join(out+a[cursor:])
- assert digest(result)==hashes[name][1],name
- write(p,result)
+for overlay in ([False,True] if fast else [False]):
+ filename='fast.patch' if overlay else 'dense-b12167.patch'
+ if overlay:hashes=json.loads((patch/'fast-hashes.json').read_text('utf8'))
+ seen=set()
+ for block in (patch/filename).read_text('utf8').split('diff --git ')[1:]:
+  lines=block.splitlines(keepends=True);name=lines[0].strip().split(' b/')[1];p=tree/name
+  assert name in hashes and p.resolve().is_relative_to(tree.resolve())
+  q=p if overlay else src/name
+  old=q.read_text('utf8') if q.is_file() else ''
+  digest=lambda s:hashlib.sha256(s.encode()).hexdigest()
+  assert digest(old)==hashes[name][0],name
+  a=old.splitlines(True);cursor=0;out=[]
+  i=next(i for i,l in enumerate(lines)if l.startswith('@@'))
+  for line in lines[i:]:
+     if line.startswith('@@'):
+         end=max(0,int(re.match(r'@@ -(\d+)',line)[1])-1)
+         assert end>=cursor
+         out+=a[cursor:end];cursor=end
+     else:
+         assert line[0] in '+- '
+         if line[0]!='+':
+             assert a[cursor]==line[1:],line
+             cursor+=1
+         if line[0]!='-':out.append(line[1:])
+  result=''.join(out+a[cursor:])
+  assert digest(result)==hashes[name][1],name
+  write(p,result)
+  seen.add(name)
+ assert seen==set(hashes)
 # MSVC embeds absolute paths of included assertions even without /FC.
 # Set logical names in the private build copy; never touch the given checkout.
 for name in ('ggml/src','tools/server'):
@@ -58,8 +70,22 @@ for sub in ('bc','bx','sched','svc'):Path(sub).mkdir(exist_ok=True)
 run(['cl',*base,'/std:c11','/Fobc\\',*(f/x for x in c)],'bc')
 run(['cl',*base,*cpp,'/Fobx\\',*(f/x for x in cxx)],'bx')
 run(['cl',*base,*cpp,'/arch:AVX512','/fp:precise','/Fosched\\',f/'ggml-backend.cpp'],'sched')
+extra=[]
+if fast:
+ # Use the CUDA-supported host compiler for this translation unit only.
+ env2=dict(os.environ)
+ ms=Path(shutil.which('cl.exe')).resolve().parents[3]
+ for key in ('PATH','INCLUDE','LIB'):
+    env2[key]=re.sub(re.escape(str(ms)),lambda _:str(host),env2[key],flags=re.I)
+ env2.update(PATH=str(cuda/'bin')+';'+env2['PATH'],TMP='.',TEMP='.')
+ assert Path(shutil.which('cl.exe',path=env2['PATH'])).resolve().is_relative_to(host)
+ shutil.copyfile(patch/'rows.cu','rows.cu')
+ run([cuda/'bin/nvcc.exe','--use-local-env','-arch=sm_120','-std=c++17','-Xcompiler','/MD,/utf-8,/bigobj',
+      '-O3','-DNDEBUG','-DGGML_SHARED','-DGGML_USE_CUDA','-D_CRT_SECURE_NO_WARNINGS',
+      '-I',src/'ggml/include','-I',src/'ggml/src','-I',src/'ggml/src/ggml-cuda','-c','rows.cu','-o','rows.obj'],'cu')
+ extra=['rows.obj',cuda/'lib/x64/cudart.lib']
 libs='kernel32.lib user32.lib gdi32.lib winspool.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib'.split()
-run(['link','/NOLOGO','/DLL','/MACHINE:X64','/INCREMENTAL:NO','/IMPLIB:ggml-base.lib','/OUT:ggml-base.dll',*[p for sub in ['bc','bx','sched']for p in Path(sub).glob('*.obj')],*libs],'base-link')
+run(['link','/NOLOGO','/DLL','/MACHINE:X64','/INCREMENTAL:NO','/IMPLIB:ggml-base.lib','/OUT:ggml-base.dll',*[p for sub in ['bc','bx','sched']for p in Path(sub).glob('*.obj')],*extra,*libs],'base-link')
 for name in ['ggml','llama','llama-common','llama-server-impl','mtmd']:
  s=subprocess.check_output(['dumpbin','/EXPORTS',str(stock/(name+'.dll'))]).decode('utf8','replace')
  v=[line.split()[3]for line in s.splitlines()if re.match(r'^\s+[0-9]+\s+[A-F0-9]+\s+[A-F0-9]{8}\s+\S+',line)]

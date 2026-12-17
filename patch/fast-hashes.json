@@ -1,0 +1,38 @@
+{
+ "common/speculative.cpp": [
+  "885978d9ddcb0b98e62f562e720b2cccde924ac1151e123f7d8cdbbbc70bdeb1",
+  "18bfaf8bd496c081e6e6a35535a45d3883e263ba60892378c4dca1f1b4acf8d6"
+ ],
+ "ggml/src/attn.inc": [
+  "eb81a58c5b87ed2746e1dfc6086a25abc6f2ae301e26e62c12861041b678ee53",
+  "7c657df8bff0465963ef06f7b514cc8a4b1cde8c4d41ec1ab98d30bb1ffe2415"
+ ],
+ "ggml/src/compact_channel.h": [
+  "fff7eb0dbd083740634dd0f00319b2f9fc5fc1df4b613fd2352ffe12fcaadd00",
+  "d36f65b454cd78ce2fd81f94a9789e3df6921539897f4cccedf7f20770ff2c1c"
+ ],
+ "ggml/src/fuse.h": [
+  "0f4a8f2078aa4c76d86f5c630e184401767bbf2888aa068f0e2ffc0350161aea",
+  "db1b81b65c108fea784d1918a71254a301c8cca3a3fbfbd32aa3dbcbffe498c0"
+ ],
+ "ggml/src/ggml-backend.cpp": [
+  "819e8165bfa1e68459d88e7cacef1c67fbbcf096d0e4304edbb25429a12ec186",
+  "c78932ae6fb8f447fcf76e78252f0eebacb54b60db155250ba6f288ec4f7b77c"
+ ],
+ "ggml/src/hook.inc": [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "352bd8d7be1f3a7b06c63c2016e8521e73c4939e261cbdaa2986898b34e35cf8"
+ ],
+ "ggml/src/split_attention.h": [
+  "657baf36ea97f1bfa59dcc82d0acb3580a504d64b2145d81cf1ea677216294ac",
+  "168ca1152235dd6f7fab607f0bdfa21b3d4753a20f871cff4be91968a011731d"
+ ],
+ "ggml/src/v4_prefetch.h": [
+  "39cfe92787d770e478fe89fd4cde7463d0e9ad8c4fa2a25de3d973f6addeba0b",
+  "24610acf9e0c3b537779ba6729eaddbe0c4dcd21e9faf9c009d433b3bf13cbc0"
+ ],
+ "tools/server/server-context.cpp": [
+  "b3274e2e8718f63d3607ef7fdafdac9f9da9ab3519df9c887cb48b8569fd7d96",
+  "24eb126043fcf3a2f6212bc89b507d1dcc6416f9d6d321ca9fdbba0edd6738e3"
+ ]
+}

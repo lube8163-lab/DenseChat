@@ -1,47 +1,38 @@
-# Dense Chat を Windows x64 で再ビルドする
+# Rebuild Dense Chat v0.4.0 for Windows x64
 
-アプリを使うだけなら [リリース](https://github.com/lube8163-lab/DenseChat/releases/tag/v0.3.0) の ZIP を展開してください。ここでは開発用に、独立した空の作業場所でエンジンとアプリを作り直します。モデルはビルドに使いません。
+**[日本語のビルド手順](BUILD.ja.md)** · [User guide](README.md) · [Download the app](https://github.com/lube8163-lab/DenseChat/releases/tag/v0.4.0)
 
-## 入力を固定する
+Build both engines in a fresh directory. You can build offline once you have the inputs below. No model or research files are required. Use short paths. The scripts use Python assertions for file checks, so leave Python optimization off.
 
-1. [llama.cpp b12167](https://github.com/ggml-org/llama.cpp/tree/240d68fcfe0c2a1f298c8e18ca181368b1914259) の未変更ソースを `llama-src` に置きます。直下に `LICENSE`、`ggml`、`vendor`、`tools` などが必要です。
-2. [b12167 の Windows x64 CUDA 12.4 版](https://github.com/ggml-org/llama.cpp/releases/download/b12167/llama-b12167-bin-win-cuda-12.4-x64.zip) を `llama-bin` に展開します。ZIP の SHA-256 は `2fcea9d2e62b481cfa7a7893a915d15962cca7fc86a9ef5fab83bcde54bfd411`。直下に DLL と `LICENSE-LLVM-OpenMP` が必要です。サーバーをリンクする際のエクスポート確認用に `llama-server-impl.dll` も残してください。
-3. NVIDIA の [CUDA 12.9 Update 1 配布情報](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.1.json) にある Windows x86_64 版の CUDA Runtime 12.9.79、cuBLAS 12.9.1.4 を使用します。`cuda` 直下にCUDA Runtime 付属の `LICENSE` と DLL 用の `bin` を用意します。cuBLAS のアーカイブの `LICENSE` は別途 `cuda` 直下に `LICENSE-cuBLAS` としてバイトを保って保存します。[CUDA 利用条件](https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html) と [同梱物の表記](NOTICE.txt) を確認してください。nvcc は使用しません。
-4. このソースを `DenseChat` に置き、上の 3 フォルダーを同じ親の下に置きます。空の `obj` と `dist` も同じ親の下に作成します。パスは短くしてください。
+## Inputs
 
-## ビルド
+Create sibling directories `DenseChat` (this repository), `llama-src`, `llama-bin`, `cuda`, `obj` and `dist`. Start with empty `obj` and `dist`.
 
-x64 Native Tools Command Prompt で `cl`、`link`、`lib`、`dumpbin` が使えることを確認します。テストした構成は MSVC 14.51.36231、Windows SDK 10.0.26100.0、Python 3.12.14、.NET Framework 4.7.2 参照アセンブリ、.NET SDK 10.0.401 の Roslyn です。Python は標準ライブラリのみ必要です。別の .NET SDK は環境変数 `DENSE_SDK` で指定できますが、未検証です。
+1. Place a clean [llama.cpp b12167 tree](https://github.com/ggml-org/llama.cpp/tree/240d68fcfe0c2a1f298c8e18ca181368b1914259) in `llama-src` with `LICENSE`, `ggml`, `vendor` and `tools` at its root.
+2. Extract [llama-b12167-bin-win-cuda-12.4-x64.zip](https://github.com/ggml-org/llama.cpp/releases/download/b12167/llama-b12167-bin-win-cuda-12.4-x64.zip) to `llama-bin`. Its SHA-256 is `2fcea9d2e62b481cfa7a7893a915d15962cca7fc86a9ef5fab83bcde54bfd411`. Keep the original DLLs, including `llama-server-impl.dll` for import generation, and `LICENSE-LLVM-OpenMP`.
+3. Use the Windows x86_64 CUDA Runtime 12.9.79 and cuBLAS 12.9.1.4 from [CUDA 12.9 Update 1](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.1.json). Put their runtime DLLs in `cuda/bin`. Keep the runtime license as `cuda/LICENSE` and save the original cuBLAS license unchanged as `cuda/LICENSE-cuBLAS`. Review the [CUDA terms](https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html) and [notices](NOTICE.txt).
+4. Install the CUDA 12.9 build tools with nvcc, headers and `lib/x64/cudart.lib`. Set `CUDA_PATH` to the toolkit root. Set `CUDA_HOST_MSVC` to the MSVC 14.38.33130 toolset directory containing `bin`, `include` and `lib`. Only the CUDA translation unit uses that host compiler.
+
+## Build
+
+Use the x64 Native Tools Command Prompt. The tested tools are MSVC 14.51.36231 (`cl`, `link`, `lib`, `dumpbin`), Windows SDK 10.0.26100.0, Python 3.12.14 (standard library), .NET Framework 4.7.2 reference assemblies and Roslyn from the .NET SDK 10.0.401. `DENSE_SDK` selects another installed SDK, which has not been tested.
 
 ```bat
 cd DenseChat
 python -B build\compile.py ..\llama-src ..\llama-bin ..\obj
+python -B build\compile.py ..\llama-src ..\llama-bin ..\obj "%CUDA_PATH%" "%CUDA_HOST_MSVC%"
 python -B build\package.py ..\llama-src ..\llama-bin ..\cuda ..\obj ..\dist ..\cuda\LICENSE-cuBLAS
 ```
 
-Python の最適化オプションは使用しないでください。検査に assert を使います。
+[compile.py](build/compile.py) applies [the base patch](patch/dense-b12167.patch) in a private tree and checks the [file hashes](patch/hashes.json). It generates import libraries from b12167, builds the scheduler for AVX-512 and links the server and speculative decoding code into one executable. The second call applies [the Fast overlay](patch/fast.patch) to the same base, verifies [another hash list](patch/fast-hashes.json) and builds [the draft projection](patch/rows.cu) for SM 120. The Fast engine goes in `obj/fast`.
 
-- [compile.py](build/compile.py) が [差分](patch/dense-b12167.patch) を作業用のコピーに適用し、各ファイルの変換前後を [SHA-256](patch/hashes.json) で照合します。入力のソースは変更しません。MSVC のファイル名埋め込みを避けるため、コピーした一部のヘッダーに相対名の行指示を付けます。
-- `ggml-base.dll` 内のスケジューラは AVX-512 向けにビルドします。b12167 の DLL からインポートライブラリを生成し、server と speculative.cpp を同じ EXE にリンクします。ブラウザー用 UI は使用しません。
-- [package.py](build/package.py) が WinForms アプリを x64 で作成し、固定の速度テスト用入力を埋め込みます。許可したファイルをまとめ、`dist` に ZIP と外側の SHA-256、ZIP 内に個別の SHA256SUMS.txt を作ります。
-- 新しい場所に展開して `DenseChat.exe` を開き、[利用方法](README.md) に沿って確認してください。`DenseChat.exe --selftest` はモデルなしで取得・保存・入力上限の簡易検査を行い、同じフォルダーの `selftest.txt` に結果を書きます。開発用の `--verify` では検査データがローカルに残るため、私的な会話は使用しないでください。
+[package.py](build/package.py) builds the x64 WinForms executable with a fixed benchmark input. It checks the [token ranking](patch/rank.txt) and [license](patch/Apache-2.0.txt), then writes an allow-listed ZIP, a checksum file and a per-file manifest. Both engines share the runtime DLLs. The official ZIP retains the Normal engine binaries from v0.3.0. Linker and archive timestamps can change. Use the published SHA-256 only for the official download.
 
-## 画面だけをビルドする
+## Check the result
 
-リポジトリ直下で次の PowerShell コマンドを実行すると、空の作業フォルダーに WinForms アプリを作成して、モデル不要の検査を実行します。検査対象には入力の改行・字下げ、本文が変更された場合の送信拒否、配信間隔と平均速度の計算が含まれます。通常のチャットには前述のエンジンと依存ファイルも必要です。
+Extract into a fresh local directory. `DenseChat.exe --selftest` checks input handling, storage and capacity without loading a model. Inspect `selftest.txt` next to the executable. Open the app and check both modes following the [user guide](README.md). Developer verification runs can write local prompts, answers and diagnostics. Keep private data out of test plans. The tracked icon is ready to use. [mark.ps1](build/mark.ps1) is optional for regenerating it with PowerShell 7.
 
-```powershell
-python -B -c "import pathlib, sys; sys.path.insert(0, 'build'); import package; p = pathlib.Path('../ui-test').resolve(); p.mkdir(); package.app(p)"
-Start-Process -Wait -FilePath ..\ui-test\DenseChat.exe -ArgumentList '--selftest' -WindowStyle Hidden
-Get-Content ..\ui-test\selftest.txt
-```
-
-アイコンは `src/Terminal.ico` を使用します。図形からアイコンを作り直す場合だけ Windows 上の PowerShell 7 で `./build/mark.ps1` を実行してください。
-
-リンカーの時刻や ZIP の更新日時が異なる場合があります。配布した ZIP の照合には Release のチェックサムを使ってください。
-
-## 使用した外部 DLL の SHA-256
-
+## External DLL hashes (SHA-256)
 
 ```text
 90052a83efd1b57a8e3616a6590b335855f81b814a4f16eecb7b5bf6d1b1d4eb  cublas64_12.dll

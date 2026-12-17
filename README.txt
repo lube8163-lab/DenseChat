@@ -1,4 +1,23 @@
-Dense Chat 0.3.0   |   Windows x64   |   Qwen3.8 27B
+Dense Chat 0.4.0   |   Windows x64   |   Qwen3.8 27B
+
+Quick start in English
+Extract the entire ZIP to a new local folder. Read 利用条件.txt and licenses/.
+Unsigned Windows 11 x64 build for one RTX 5070 12 GB, 32 GiB RAM and an
+AVX-512F CPU. Requires .NET Framework 4.7.2+ and the Visual C++ v14 x64 runtime.
+Start DenseChat.exe. Choose GGUF を選択 to open the exact local file below.
+モデルを取得 downloads the model only after confirmation. Ctrl+Enter sends.
+Enter adds a newline. 設定 opens settings. 停止 stops generation.
+
+NORMAL starts by default. 高速（実験） offers experimental Fast mode for
+8,192 context. Confirm with はい to skip eight FFNs during generation. Answers
+and accuracy can change. Repetition and wrong answers are possible. No speed
+guarantee. 通常に戻す restores Normal with the conversation intact. 新しい会話
+clears it and restores Normal. 速度テスト runs a separate 333 → 192 test
+with a 2,048 context in Normal and 8,192 in Fast. CPU+10 and CPU+12 indicate
+more CPU work when free VRAM is below 11,500 and 11,350 MiB respectively.
+Free RAM must be at least 15,800 MiB. Free VRAM must be at least 11,060 MiB
+in Normal or 11,250 MiB in Fast. Local inference. No weights in this ZIP.
+English guide and checksums at https://github.com/lube8163-lab/DenseChat
 
 起動する
 1. ZIP を PC 内の新しいフォルダーに「すべて展開」します。古い版との混在は避けてください。
@@ -17,10 +36,10 @@ Dense Chat 0.3.0   |   Windows x64   |   Qwen3.8 27B
 ・NVIDIA ドライバー付属の nvidia-smi、.NET Framework 4.7.2 以上、Visual C++ v14 x64 が必要です。
   https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist
   Python、CUDA Toolkit、開発環境、外部の推論サーバーは起動に不要です。
-・必要な空きの目安は RAM 15,800 MiB 以上、VRAM 11,060 MiB 以上です。
+・必要な空きの目安は RAM 15,800 MiB 以上、通常の VRAM 11,060 MiB 以上です。
   起動前の確認で空きが足りない場合や GPU が 83℃ 以上の場合は理由を表示します。
   起動後もほかのアプリの負荷で失速やエラーが起きることがあります。
-・展開だけで約1.41 GB、重みの新規保存には別に17 GiB以上の空きを用意してください。
+・展開だけで約1.42 GB、重みの新規保存には別に17 GiB以上の空きを用意してください。
 
 対応モデルは次の1ファイルだけです
   kabe0515/memt-Qwen3.8-27b-nf4-gguf
@@ -35,14 +54,23 @@ Dense Chat 0.3.0   |   Windows x64   |   Qwen3.8 27B
 処理にはインターネット接続が必要です。外部への送信内容に会話は含みません。
 Hugging Face への HTTPS 接続とその配信先を利用し、既存ファイルは上書きしません。
 容量やハッシュが合わないファイルを読み込みません。認証必須・プロキシ必須の環境は未対応です。
-公開前は配信先、先頭部分の取得、保存と検証の小規模試験まで確認しました。全量の再取得は未検証です。
+従来版で配信先、先頭部分の取得、保存と検証の小規模試験まで確認しました。全量の再取得は未検証です。
+
+モードを選ぶ
+・起動時は「通常」です。文脈 8,192 で「高速（実験）」を押し、確認後に切り替えます。
+  高速は生成時に 8 層の FFN を省き、内蔵 MTP の候補を最大 4 個にします。
+  回答や精度が変わり、誤りや繰り返しが増える可能性があります。速くなる保証はありません。
+・高速の起動には空き VRAM 11,250 MiB 以上が必要です。11,500 MiB 未満では
+  CPU 分担を増やし、11,350 MiB 以上なら CPU+10、それ未満なら CPU+12 と表示します。
+・応答後または停止後に「通常に戻す」で履歴を保って戻れます。切替後は全履歴を再処理します。
+  以前の発言はそのまま残ります。「新しい会話」は履歴を消去し、通常に戻ります。
 
 会話を続ける
 ・初期設定は文脈 8,192、思考と回答の合計上限 2,048 トークンです。
   入力には過去のやり取りと思考も含みます。足りない場合は必要な量を表示します。
   「思考を表示」をオフにしても計算量と履歴は変わりません。回答前の待ちが長くなることがあります。
 ・「停止」の後は届いたところまでを履歴に残します。受信を打ち切り、推論用の状態を消して、
-  次の送信時に履歴を処理し直します。消去を確認できなければエンジンを起動し直します。
+  次の送信時に履歴を処理し直します。高速時や消去を確認できない場合はエンジンを起動し直します。
   応答が始まる前の停止やモデルの切り替えなどでも、読み込みが必要になることがあります。
 ・「新しい会話」を選ぶと以前の会話は以後の質問に加えません。
   会話の保存・復元機能はありません。必要な回答は終了前にコピーしてください。
@@ -63,7 +91,7 @@ Hugging Face への HTTPS 接続とその配信先を利用し、既存ファイ
   入力と回答、ファイルパスを含みません。外部へ自動投稿しません。
 
 速さの確認
-・「速度テスト」は専用の文脈 2,048、暖機後 333 入力、192 固定出力で計測します。
+・「速度テスト」は選択中のモード（通常は文脈 2,048、高速は 8,192）で暖機後 333 入力、192 固定出力で計測します。
   固定テストの初回受信と合計時間は準備・暖機を終えた後の値です。準備時間を別に表示します。
   TTFT は初回受信まで、p95 は隣り合う配信 ID の間隔の 95 パーセンタイルです。
   MTP はモデルの候補採用数と提案数です。実際の会話の速度は内容やほかの処理に左右されます。
@@ -72,4 +100,4 @@ Hugging Face への HTTPS 接続とその配信先を利用し、既存ファイ
   送信や速度テストを始めるまでモデルを読み込みません。
 
 使い方と更新情報
-https://github.com/lube8163-lab/DenseChat/releases/tag/v0.3.0
+https://github.com/lube8163-lab/DenseChat/releases/tag/v0.4.0

@@ -10,8 +10,8 @@ using System.Threading.Tasks;
 using System.Reflection;
 using Map=System.Collections.Generic.Dictionary<string,object>;
 
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyFileVersion("0.4.0.0")]
 [assembly: AssemblyTitle("Dense Chat")]
 namespace DenseChat {
 internal sealed class TranscriptBox:RichTextBox {
@@ -39,7 +39,7 @@ internal sealed partial class Window:Form {
     string path="",history="";
     bool active,closePending,validCache;
     readonly List<Turn> turns=new List<Turn>();
-    internal class Turn {public string user,answer,stats; public bool pending,canceled,limited,streaming;}
+    internal class Turn {public string user,answer,stats,mode; public bool pending,canceled,limited,streaming;}
     readonly TextBox input=new TextBox{Multiline=true,AcceptsReturn=true,ScrollBars=ScrollBars.Vertical,MaxLength=500000,BorderStyle=BorderStyle.None};
     readonly TranscriptBox transcript=new TranscriptBox{MaxLength=Int32.MaxValue,BorderStyle=BorderStyle.None,ReadOnly=true,DetectUrls=false,BackColor=Color.White,HideSelection=false};
     readonly ComboBox context=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=94};
@@ -48,8 +48,18 @@ internal sealed partial class Window:Form {
     void Wire(){
         choose.Click+=(o,e)=>{using(var d=new OpenFileDialog{Filter="GGUF モデル|*.gguf",FileName=Platform.FileName,CheckFileExists=true})if(d.ShowDialog(this)==DialogResult.OK)SelectModel(d.FileName);};
         fetch.Click+=async(o,e)=>await Download();
+        modeButton.Click+=(o,e)=>{
+            if(active)return;
+            if(!client.Fast){
+                if(SizeTokens!=8192){Error("高速（実験）には「設定」で文脈 8,192 を選んでください。");return;}
+                if(plan==null&&MessageBox.Show(this,
+                    "生成時に 8 層の FFN を省き、最大 4 候補を検証します。\n回答や精度が変わり、誤りや繰り返しが増えることがあります。速度は保証されません。\n\n文脈は 8,192 専用です。会話は保持し、次の送信時に全履歴を処理します。\n高速（実験）に切り替えますか？",
+                    "高速（実験）",MessageBoxButtons.YesNo,MessageBoxIcon.None,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+            }
+            SwitchMode(!client.Fast);
+        };
         clear.Click+=(o,e)=>NewChat();
-        speed.Click+=async(o,e)=>{if(MessageBox.Show(this,"専用の文脈 2,048 で暖機し、333 入力から 192 トークンを生成します。\n会話は保持し、次の発言時に履歴を再処理します。","速度テスト",MessageBoxButtons.OKCancel)==DialogResult.OK)await Execute("main","",true);};
+        speed.Click+=async(o,e)=>{if(MessageBox.Show(this,client.Mode+"（文脈 "+BenchContext.ToString("N0")+"）で暖機し、333 入力から 192 トークンを生成します。\n会話は保持し、次の発言時に履歴を再処理します。","速度テスト",MessageBoxButtons.OKCancel)==DialogResult.OK)await Execute("main","",true);};
         input.KeyDown+=async(o,e)=>{if(e.Control&&e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;if(send.Enabled)await Execute("chat",input.Text);}};
         send.Click+=async(o,e)=>await Execute("chat",input.Text);
         stop.Click+=(o,e)=>Cancel();
@@ -71,13 +81,24 @@ internal sealed partial class Window:Form {
         status.ForeColor=Ui.Mid;Settings(false);Render();SetBusy(active);
         if(plan==null&&!active&&Visible)input.Focus();
     }
+    int BenchContext{get{return client.Fast?8192:2048;}}
+    void SwitchMode(bool fast){
+        if(active)return;
+        client.ChangeMode(fast);validCache=false;
+        bench=null;meter.Reset();Summary();Render();SetBusy(false);
+        tips.SetToolTip(status,null);status.ForeColor=fast?Ui.Warn:Ui.Mid;
+        status.Text=fast?"高速（実験）　8 層の FFN を省略します。回答と精度が変わる可能性があります。":"通常に戻しました。次の送信時に全履歴を処理します。";
+        if(plan==null)input.Focus();
+    }
     void NewChat(){
+        client.ChangeMode(false);SetBusy(false);
         history="";bench=null;Summary();input.Clear();turns.Clear();validCache=false;Render();
         meter.Reset();save.Enabled=false;status.ForeColor=Ui.Mid;status.Text="送信する履歴は空です。";if(plan==null)input.Focus();
     }
     void SetBusy(bool value){
         active=value;
-        choose.Enabled=clear.Enabled=fetch.Enabled=context.Enabled=output.Enabled=!value;
+        choose.Enabled=clear.Enabled=fetch.Enabled=modeButton.Enabled=output.Enabled=!value;
+        context.Enabled=!value&&!client.Fast;
         speed.Enabled=!value&&path.Length>0;
         stop.Enabled=stop.Visible=value;send.Visible=!value;
         save.Enabled=!value&&meter.CanSave;
@@ -106,7 +127,7 @@ internal sealed partial class Window:Form {
         }
         int number=0;
         foreach(var t in turns){
-            Line("›  YOU    /    "+(++number).ToString("00")+"\n",Ui.Violet,labelFont);
+            Line("›  YOU    /    "+(++number).ToString("00")+(t.mode==null?"":"    "+t.mode)+"\n",Ui.Violet,labelFont);
             Line(t.user+(t.user.EndsWith("\n",StringComparison.Ordinal)?"\n":"\n\n"),Ink,textFont);
             if(t.pending){
                 Line("›  QWEN    /    27B\n",Sea,labelFont);
@@ -179,7 +200,7 @@ internal sealed partial class Window:Form {
         }
         double click=Session.Now;
         var s=new Sample{name=name,startMs=click,limit=diagnostic?192:(int)output.Value};
-        int ctx=diagnostic?2048:SizeTokens;
+        int ctx=diagnostic?BenchContext:SizeTokens;
         cancel=new CancellationTokenSource();var ct=cancel.Token;SetBusy(true);
         meter.Begin(diagnostic,ctx,s.startMs);clock.Start();
         var turn=new Turn{user=message,answer="",pending=true};
@@ -190,6 +211,11 @@ internal sealed partial class Window:Form {
         try{
             await Task.Run(()=>{
                 client.Ensure(path,ctx,Progress,ct);
+                Invoke((Action)(()=>{
+                    turn.mode=client.Fast?(client.Compact?"FAST EXP   /   CPU+"+client.Blocks:"FAST EXP"):"NORMAL";
+                    meter.Fast=client.Fast;meter.Blocks=client.Blocks;
+                    Summary();
+                }));
                 if(diagnostic){
                     validCache=false;
                     Progress("速度テストのため暖機中…");
@@ -230,7 +256,7 @@ internal sealed partial class Window:Form {
             if(ct.IsCancellationRequested && started && !closePending && !diagnostic){
                 s.erased=await Task.Run(()=>client.ClearCanceled());
             }
-            if(s.erased<=0)await Task.Run(()=>client.Reset());
+            if(client.Fast||s.erased<=0)await Task.Run(()=>client.Reset());
             s.cancelMs=Session.Now-before;validCache=false;
             if(started){history=s.prompt+turn.answer;turn.streaming=false;turn.canceled=true;Render();}
             else if(!diagnostic){turns.Remove(turn);input.Text=draft;input.SelectionStart=input.TextLength;Render();}
@@ -254,7 +280,14 @@ internal sealed partial class Window:Form {
             SelectModel((string)m["path"]);
             foreach(Map a in (System.Collections.IEnumerable)m["steps"]){
                 string id=(string)a["name"];
-                if(id=="new"){clear.PerformClick();if(history.Length>0||turns.Count!=0)throw new Exception("clear");continue;}
+                if(id=="fast"||id=="normal"){
+                    string prior=history;
+                    if(client.Fast!=(id=="fast"))modeButton.PerformClick();
+                    if(client.Fast!=(id=="fast")||prior!=history||validCache||meter.CanSave||context.Enabled==client.Fast)
+                        throw new Exception("mode transition");
+                    continue;
+                }
+                if(id=="new"){clear.PerformClick();if(history.Length>0||turns.Count!=0||client.Fast)throw new Exception("clear");continue;}
                 input.Text=(string)a["message"];
                 string raw=a.ContainsKey("raw")?(string)a["raw"]:null;
                 if(a.ContainsKey("suffix"))raw=history+(string)a["suffix"];

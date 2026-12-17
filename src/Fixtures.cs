@@ -24,6 +24,16 @@ internal static class Fixtures {
             test(Platform.Trusted(new Uri(Platform.Url)));
             test(Platform.Trusted(new Uri("https://cas-bridge.xethub.hf.co/a")));
             foreach(string f in new[]{"http://huggingface.co/a","https://huggingface.co.example.org","https://example.org@huggingface.co","https://127.0.0.1/x"})test(!Platform.Trusted(new Uri(f)));
+            test(Platform.CpuBlocks(false,12227,11060)==7);
+            test(Platform.CpuBlocks(true,12227,11500)==7);
+            test(Platform.CpuBlocks(true,12227,11499)==10);
+            test(Platform.CpuBlocks(true,12227,11350)==10);
+            test(Platform.CpuBlocks(true,12227,11349)==12);
+            test(Platform.CpuBlocks(true,12227,11250)==12);
+            foreach(bool fast in new[]{true,false}){
+                try{Platform.CpuBlocks(fast,12227,fast?11249:11059);throw new Exception("low VRAM");}
+                catch(InvalidOperationException){passed++;}
+            }
             Session.Capacity(6144,2048,8192);
             try{Session.Capacity(6145,2048,8192);throw new Exception("overflow");}catch(InvalidOperationException){passed++;}
             string pre="<|im_start|>system\ncontext<|im_end|>\n";

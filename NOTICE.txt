@@ -1,4 +1,10 @@
-Dense Chat 0.3.0　Windows x64
+Dense Chat 0.4.0　Windows x64
+Read this document and the original notices in licenses/ before use. No new project-wide
+license is granted. Third-party terms apply. The modified llama.cpp server and ggml
+use the upstream MIT license. NVIDIA components are for use with this application
+only, subject to the bundled terms. Do not extract or redistribute them separately.
+The model is a separate download. Review its terms before downloading or using it.
+
 使用前にこの文書と各コンポーネントの原文を確認してください。
 
 この公開にはプロジェクト独自の新しいライセンスを設定していません。
@@ -30,3 +36,10 @@ Windows、.NET Framework、Visual C++ ランタイム、NVIDIA ドライバー�
 GGUF の重みは含みません。モデルの利用・ダウンロード前に配布元と原モデルの利用条件を確認してください。
 https://huggingface.co/kabe0515/memt-Qwen3.8-27b-nf4-gguf
 
+■ Vocabulary ranking / 高速モード用の語彙順位表
+nathancy, Qwen3.8-27B-Q4_K_M_ish-specexec, vocab-rank-mix-v1.txt
+https://huggingface.co/nathancy/Qwen3.8-27B-Q4_K_M_ish-specexec/blob/5ac9ba4554daf018aba534b0e80f7a959fa60c1b/vocab-rank-mix-v1.txt
+Apache License 2.0. Unmodified token ID list, renamed to rank.txt.
+See patch/Apache-2.0.txt in source or licenses/Apache-2.0.txt in the ZIP.
+順位表はファイル名のみ変更しています。高速版は上記 llama.cpp の変更に加え、
+候補用射影・検証幅・注意処理・一部 FFN の省略と先読み処理を変更しています。

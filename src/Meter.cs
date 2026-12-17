@@ -12,6 +12,8 @@ internal sealed class Meter:Control {
     readonly List<PointF> series=new List<PointF>();
     int left,processed;
     bool benchmark,live,measuring;
+    public bool Fast;
+    public int Blocks;
     double started,elapsed,first,rate,span;
     int input,tokens,context,draft,accepted;
     string state="";
@@ -160,10 +162,10 @@ internal sealed class Meter:Control {
         using(var img=new Bitmap(2240,604,PixelFormat.Format24bppRgb))
         using(var g=Graphics.FromImage(img)){
             g.Clear(Ui.Ground);Ui.Canvas(g,2);
-            Ui.Brand(g,26,40,820);
-            Ui.Text(g,"LOCAL INFERENCE   /   "+(benchmark?"BENCHMARK":"CHAT"),1091,40,13,Ui.Mid,false,Ui.Mono,2);
+            Ui.Brand(g,26,40,820,Fast);
+            Ui.Text(g,(Fast?(Blocks>7?"FAST EXP CPU+"+Blocks:"FAST EXP"):"NORMAL")+"   /   "+(benchmark?"BENCHMARK":"CHAT"),1091,40,13,Ui.Mid,false,Ui.Mono,2);
             Draw(g,24,77,1072);
-            Ui.Text(g,"Dense Chat   v0.3.0",30,265,13,Ui.Low);
+            Ui.Text(g,"Dense Chat   v0.4.0",30,265,13,Ui.Low);
             string footer=(!benchmark&&body>0?"本文開始 "+Number(body/1000)+" s     ":"")+"CTX "+Count(context)+"     KV F16"+(draft>0?"     MTP "+accepted+" / "+draft+" accepted":"");
             Ui.Text(g,footer,1089,265,13,Ui.Mid,false,Ui.Mono,2);
             img.Save(path,ImageFormat.Png);

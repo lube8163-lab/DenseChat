@@ -1,0 +1,591 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1525,6 +1525,9 @@
+     }
+ };
+ 
++extern "C" __declspec(dllimport) void v21_begin(const int *,int);
++extern "C" __declspec(dllimport) void v21_round(const int *,int,int);
++extern "C" __declspec(dllimport) void v21_step(int);
+ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
+ 
+@@ -1654,6 +1657,8 @@
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        GGML_ASSERT(seq_id==0 && n_seq==1);
++        v21_begin(prompt.data(),int(prompt.size()));
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+ 
+@@ -1815,6 +1820,8 @@
+                 continue;
+             }
+ 
++            GGML_ASSERT(dp.prompt && seq_id==0 && !params.probabilistic);
++            v21_round(dp.prompt->data(),int(dp.prompt->size()),dp.id_last);
+             n_drafting++;
+             drafting[seq_id] = true;
+             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
+@@ -1861,7 +1868,9 @@
+                 llama_set_nextn_layer_offset(ctx_dft, i);
+             }
+ 
++            v21_step(i);
+             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            v21_step(-1);
+             if (ret != 0) {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                 break;
+diff --git a/ggml/src/attn.inc b/ggml/src/attn.inc
+--- a/ggml/src/attn.inc
++++ b/ggml/src/attn.inc
+@@ -1,11 +1,11 @@
+ // Reuse the same causal inputs and cached K,V storage. No extra projection.
+ struct Solo {
+-    ggml_tensor out[4], q[4], mask[4], key[4], value[4];
+-    ggml_tensor *nodes[4];
++    ggml_tensor out[6], q[6], mask[6], key[6], value[6];
++    ggml_tensor *nodes[6];
+ };
+ static bool crossed(){return pos>=0 && pos/256!=(pos+batch-1)/256;}
+ static int select_width(ggml_tensor *o){
+-    if(!body||!fix||o->op!=GGML_OP_FLASH_ATTN_EXT||batch<2||batch>3)return 0;
++    if(!body||!fix||o->op!=GGML_OP_FLASH_ATTN_EXT||batch<2||batch>6)return 0;
+     if(o->ne[0]!=256||o->ne[1]!=24||o->ne[2]!=batch||o->ne[3]!=1||
+        !o->src[3]||o->src[4]||o->src[5]||o->src[1]->type!=GGML_TYPE_F16||
+        o->src[2]->type!=GGML_TYPE_F16||o->src[1]->ne[2]!=4)return 0;
+@@ -16,14 +16,14 @@
+ static Solo &setup_slices(ggml_tensor *o,int width,int &nout){
+     auto *m=o->src[3];int nk=(int)o->src[1]->ne[1];
+     GGML_ASSERT(m->ne[0]==nk && o->src[2]->ne[1]==nk && o->src[0]->ne[1]==batch);
+-    static Solo slot[4][64];
++    static Solo slot[7][64];
+     GGML_ASSERT(layer>=0&&layer<64);
+     auto &s=slot[batch][layer];
+     nout=0;
+     for(int first=0;first<batch;){
+         const int n=std::min(std::min(width,batch-first),pos<0?batch:256-((pos+first)%256));
+         const int len=pos<0?nk:std::min(nk,((pos+first+256)/256)*256);
+-        int j=nout++;
++        GGML_ASSERT(nout<6&&n>=1); int j=nout++;
+         auto slice=[first,n](ggml_tensor &a,int axis){GGML_ASSERT(a.ne[axis]==batch);a.ne[axis]=n;a.data=(char*)a.data+first*a.nb[axis];};
+         s.out[j]=*o;s.q[j]=*o->src[0];s.mask[j]=*m;
+         slice(s.q[j],1);slice(s.out[j],2);slice(s.mask[j],1);
+@@ -40,5 +40,7 @@
+     auto &s=setup_slices(o,width,n);
+     auto part=ggml_graph_view(g,i,i+1);
+     part.n_nodes=n;part.nodes=s.nodes;
++    if(batch>3 && layer==3 && audit17())
++        std::fprintf(stderr,"pair17 pos=%d width=%d pieces=%d\n",pos,batch,n);
+     return ggml_backend_graph_compute_async(b,&part);
+ }
+diff --git a/ggml/src/compact_channel.h b/ggml/src/compact_channel.h
+--- a/ggml/src/compact_channel.h
++++ b/ggml/src/compact_channel.h
+@@ -110,7 +110,7 @@
+ inline bool apply(cache *& state, ggml_backend_t cpu, ggml_backend_t gpu,
+                   ggml_cgraph & graph, ggml_tensor * source, unsigned step, int split_id) {
+     static const char * widths = std::getenv("DENSE_CHANNEL_BLOCKS");
+-    const bool four=source && dense_v4::split_small() && source->ne[1]>=2 && source->ne[1]<=4 && ggml_nrows(source)==source->ne[1];
++    const bool four=source && dense_v4::split_small() && source->ne[1]>=2 && source->ne[1]<=6 && ggml_nrows(source)==source->ne[1];
+     if (!widths || graph.n_nodes != 4 || !source || !gpu->iface.get_tensor_async ||
+             (!four && ggml_nrows(source) != 1) || !ggml_is_contiguous(source) || source->type != GGML_TYPE_F32) return false;
+     auto * act = graph.nodes[2], * out = graph.nodes[3];
+diff --git a/ggml/src/fuse.h b/ggml/src/fuse.h
+--- a/ggml/src/fuse.h
++++ b/ggml/src/fuse.h
+@@ -147,6 +147,76 @@
+     else{d0=final6(m);d1=final6(n);d2=final6(m3);}
+ }
+ 
++// Inside fuse15. Four independent position accumulators per decoded block.
++// The eight-position path reuses the row while it remains hot, in two passes of four.
++template<int P>
++static __forceinline void s1_mul(Vec q,Vec k,const In6 *v,int stride,int base,Vec *a){
++    #pragma loop(ivdep)
++    for(int j=0;j<P;j++){
++        Vec y=_mm512_loadu_si512(v[j*stride].z+base);
++        a[j]=_mm512_dpwssd_epi32(a[j],_mm512_maddubs_epi16(q,y),k);
++    }
++}
++template<int P,int J>
++static __forceinline void s1_q4(const Byte*r,Vec ks,const In6*v,int stride,Vec*a){
++    // Unpack the two 32-byte bands together.
++    Vec b=_mm512_broadcast_i64x4(read6(r+16+32*J));
++    Vec q=_mm512_and_si512(_mm512_mask_srli_epi16(b,0xffff0000u,b,4),_mm512_set1_epi8(15));
++    Vec ix=_mm512_mask_set1_epi16(_mm512_set1_epi16(2*J),0xffff0000u,2*J+1);
++    s1_mul<P>(q,_mm512_permutexvar_epi16(ix,ks),v,stride,64*J,a);
++}
++template<int P,int J>
++static __forceinline void s1_q6(const Byte*r,Vec ks,const In6*v,int stride,Vec*a){
++    Vec lo=_mm512_loadu_si512(r+64*J);
++    Vec hi=_mm512_broadcast_i64x4(read6(r+128+32*J));
++    Vec h0=_mm512_mask_blend_epi32(0xff00,_mm512_slli_epi16(hi,4),_mm512_slli_epi16(hi,2));
++    Vec h1=_mm512_mask_srli_epi16(hi,0xffff0000u,hi,2);
++    Vec q0=_mm512_ternarylogic_epi32(_mm512_and_si512(lo,_mm512_set1_epi8(15)),h0,_mm512_set1_epi8(48),0xf8);
++    Vec q1=_mm512_ternarylogic_epi32(_mm512_and_si512(_mm512_srli_epi16(lo,4),_mm512_set1_epi8(15)),h1,_mm512_set1_epi8(48),0xf8);
++    s1_mul<P>(q0,_mm512_permutexvar_epi16(ix6(8*J),ks),v,stride,128*J,a);
++    s1_mul<P>(q1,_mm512_permutexvar_epi16(ix6(8*J+4),ks),v,stride,128*J+64,a);
++}
++template<int K,int P>
++static __forceinline void s1_row(int N,const Byte*r,const In6 *v,int stride,float**dst,int row){
++    __m256 acc[P];__m128 off[P];
++    for(int j=0;j<P;j++){acc[j]=_mm256_setzero_ps();off[j]=_mm_setzero_ps();}
++    for(int i=0;i<N;i++,r+=K==4?144:210){
++        Vec a[P];for(int j=0;j<P;j++)a[j]=_mm512_setzero_si512();
++        I6 sc;float d=half4(r+(K==4?0:208));
++        if constexpr(K==4){
++            U s[3];memcpy(s,r+4,12);
++            constexpr U M=0x3f3f3f3f,B=0x0f0f0f0f,H=0x03030303;
++            U c=(s[2]&B)|(((s[0]>>6)&H)<<4),z=((s[2]>>4)&B)|(((s[1]>>6)&H)<<4);
++            sc=_mm256_cvtepu8_epi16(_mm_set_epi32(z,s[1]&M,c,s[0]&M));
++            float h=half4(r+2);
++            auto mn=_mm256_extracti128_si256(sc,1);
++            for(int j=0;j<P;j++)off[j]=min6(v[i+j*stride],mn,h,off[j]);
++            Vec k=_mm512_castsi256_si512(sc);
++            s1_q4<P,0>(r,k,v+i,stride,a);s1_q4<P,1>(r,k,v+i,stride,a);
++            s1_q4<P,2>(r,k,v+i,stride,a);s1_q4<P,3>(r,k,v+i,stride,a);
++        }else{
++            sc=_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(r+192)));
++            Vec k=_mm512_castsi256_si512(sc);
++            s1_q6<P,0>(r,k,v+i,stride,a);s1_q6<P,1>(r,k,v+i,stride,a);
++        }
++        for(int j=0;j<P;j++){
++            auto &x=v[i+j*stride];I6 sum=fold6(a[j]);
++            if constexpr(K==6)sum=_mm256_sub_epi32(sum,_mm256_slli_epi32(_mm256_madd_epi16(read6(x.sums),sc),5));
++            acc[j]=add6(x,d,sum,acc[j]);
++        }
++    }
++    for(int j=0;j<P;j++){
++        if constexpr(K==4)dst[j][row]=final6(acc[j])+final6(off[j]);
++        else dst[j][row]=final6(acc[j]);
++    }
++}
++
++template<int P>
++static __forceinline void group17(ggml_tensor*w,int n,const Byte*r,const In6 *v,float**dst,int row){
++    if(w->type==GGML_TYPE_Q4_K)s1_row<4,P>(n/256,r,v,80,dst,row);
++    else s1_row<6,P>(n/256,r,v,80,dst,row);
++}
++
+ static int mode,cols,patched;
+ static uint64_t bytes;
+ struct alignas(64) Job {
+@@ -169,7 +239,7 @@
+     GGML_ASSERT(nt==8&&job.t==t);
+     auto w=t->src[0],x=t->src[1];
+     const int n=int(w->ne[0]),rows=int(w->ne[1]);
+-    alignas(64) In6 v[4][80];float* dst[4];
++    alignas(64) In6 v[6][80];float* dst[6];
+     for(int j=0;j<cols;++j){
+         quant((float*)((Byte*)x->data+j*x->nb[1]),v[j],n);
+         dst[j]=(float*)((Byte*)t->data+j*t->nb[1]);
+@@ -177,7 +247,11 @@
+     auto block=[&](int start,int stop){
+         for(int i=start;i<stop;i++){
+             auto r=(const Byte*)w->data+i*w->nb[1];
+-            if(cols==3 && mode!=1){
++            if(cols>=4 && mode!=1) {
++                if(cols==4)group17<4>(w,n,r,v[0],dst,i);
++                if(cols==5)group17<5>(w,n,r,v[0],dst,i);
++                if(cols==6)group17<6>(w,n,r,v[0],dst,i);
++            }else if(cols==3 && mode!=1){
+                 if(w->type==GGML_TYPE_Q4_K)triple15<4>(r,n/256,v[0],v[1],v[2],dst[0][i],dst[1][i],dst[2][i]);
+                 else triple15<6>(r,n/256,v[0],v[1],v[2],dst[0][i],dst[1][i],dst[2][i]);
+             }else{
+@@ -202,7 +276,7 @@
+     auto w=t->src[0],x=t->src[1];
+     if(w->type!=GGML_TYPE_Q4_K&&w->type!=GGML_TYPE_Q6_K)return;
+     if(mode==3 && w->type!=GGML_TYPE_Q4_K)return;
+-    GGML_ASSERT(patched<4&&cols<=4&&t->ne[1]==cols&&x->ne[1]==cols&&x->type==GGML_TYPE_F32&&t->type==GGML_TYPE_F32);
++    GGML_ASSERT(patched<4&&cols<=6&&t->ne[1]==cols&&x->ne[1]==cols&&x->type==GGML_TYPE_F32&&t->type==GGML_TYPE_F32);
+     GGML_ASSERT(t->ne[2]==1&&t->ne[3]==1&&w->ne[0]==x->ne[0]&&w->ne[1]==t->ne[0]);
+     GGML_ASSERT(w->ne[0]%256==0&&w->ne[0]<=80*256&&x->nb[0]==4&&t->nb[0]==4&&ggml_is_contiguous(w));
+     auto& j=tasks[patched++];j.t=t;j.ticket.store(0,std::memory_order_relaxed);
+@@ -219,7 +293,7 @@
+ 
+ static ggml_status execute(ggml_backend_t b,ggml_cgraph *g,int n){
+     static const bool enabled=std::getenv("DENSE_FUSE") && std::atoi(std::getenv("DENSE_FUSE"));
+-    if(!enabled || n<2 || n>3)return ggml_backend_graph_compute(b,g);
++    if(!enabled || n<2 || n>6)return ggml_backend_graph_compute(b,g);
+     if(!quant)setup();
+     cols=n;patched=0;
+     for(int i=0;i<g->n_nodes;i++)patch(g->nodes[i]);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1207,7 +1207,7 @@
+ struct ggml_backend_sched {
+     dense_dma_prefetch::storage * up_windows;
+     dense_channel::cache * channels;
+-    dense_channel::cache * small[5];
++    dense_channel::cache * small[7];
+     ggml_backend_event_t dense_input_ready;
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
+@@ -2281,9 +2281,11 @@
+     }
+ }
+ 
++#include "hook.inc"
+ static enum ggml_status dense_submit(ggml_backend_sched_t sched, int split_id, unsigned step) {
+     auto * split = &sched->splits[split_id];
+     auto * backend = sched->backends[split->backend_id];
++    if(row21::enabled)return row21::submit(backend,&split->graph);
+     const size_t weights = step ? dense_hybrid::weight_bytes(split->graph) : 0;
+     const char * last = split->graph.n_nodes ? split->graph.nodes[split->graph.n_nodes - 1]->name : "";
+     dense_hybrid::observation compute(step, split_id, ggml_backend_name(backend), "compute", weights, last);
+@@ -2293,7 +2295,7 @@
+         if(!fallback.edges.empty()) return ggml_backend_graph_compute(backend,&split->graph);
+         return ggml_backend_graph_compute_async(backend,&split->graph);
+     }
+-    if(split_attention::body && split_attention::batch>=2 && split_attention::batch<=3){
++    if(split_attention::body && split_attention::batch>=2 && (split_attention::batch<=3||(split_attention::batch<=6&&split_attention::groups17()))){
+         return split_attention::submit(backend,&split->graph);
+     }
+     return ggml_backend_graph_compute_async(backend, &split->graph);
+@@ -2419,7 +2421,7 @@
+                 ggml_backend_sched_get_tensor_backend(sched,split->inputs[0]) == sched->backends[0] &&
+                 tensor_copy(split->inputs[0],split_backend_id,sched->cur_copy) ==
+                     split->graph.nodes[0]->src[1] &&
+-                dense_channel::apply((ggml_nrows(split->inputs[0])>=2 && ggml_nrows(split->inputs[0])<=4?sched->small[ggml_nrows(split->inputs[0])]:sched->channels),split_backend,sched->backends[0],
++                dense_channel::apply((ggml_nrows(split->inputs[0])>=2 && ggml_nrows(split->inputs[0])<=6?sched->small[ggml_nrows(split->inputs[0])]:sched->channels),split_backend,sched->backends[0],
+                                      split->graph,split->inputs[0],step,split_id);
+             if (channel && !split->dense_channel_reported) {
+                 split->dense_channel_reported = true;
+diff --git a/ggml/src/hook.inc b/ggml/src/hook.inc
+--- a/ggml/src/hook.inc
++++ b/ggml/src/hook.inc
+@@ -0,0 +1,63 @@
++// Single-slot experiment. The only valid interval is the synchronous draft process call.
++extern "C" float v21_exec(void *,const void *,const float *,float *,const int *,bool,bool);
++namespace row21 {
++static constexpr int V=248320,K=98304;
++static int rows[K],rank[K],beg=-1,cut=-1,call=0;
++static unsigned char use[V];
++static bool loaded=false,dirty=false,enabled=false,hit=false;
++static void select(const int *xs,int count,int last,int n){
++    if(!loaded){
++        auto f=std::fopen("rank.txt","rb"); GGML_ASSERT(f);
++        for(auto &i:rank){ GGML_ASSERT(std::fscanf(f,"%d",&i)==1 && i>=0 && i<V && !use[i]);use[i]=1;}
++        std::fclose(f);loaded=true;
++    }
++    GGML_ASSERT(n>=0 && n<=count+1);
++    std::memset(use,0,V);
++    int nr=0;
++    auto add=[&](int id){GGML_ASSERT(id>=0&&id<V);if(!use[id]){use[id]=1;++nr;}};
++    for(int i=0;i<n;++i)add(i<count?xs[i]:last);
++    GGML_ASSERT(nr<K);
++    for(int i:rank){add(i);if(nr==K)break;}
++    int j=0;
++    for(int i=0;i<V;++i)if(use[i]){rows[j++]=i;}
++    GGML_ASSERT(j==K);
++    dirty=true;
++}
++extern "C" __declspec(dllexport) void v21_begin(const int *xs,int n){
++    beg=n;cut=0;call=0;enabled=false;dirty=false;
++    // selection deliberately deferred until the first draft
++}
++extern "C" __declspec(dllexport) void v21_round(const int *xs,int count,int last){
++    GGML_ASSERT(beg>0 && count>=beg);
++    ++call;
++    const int completed=count+1-beg;
++    int next=completed/64*64;
++    GGML_ASSERT(next>=cut);
++    if((call==1||next!=cut)){
++        select(xs,count,last,beg+next);cut=next;
++    }
++}
++extern "C" __declspec(dllexport) void v21_step(int i){
++    if(i<0){
++        GGML_ASSERT(!enabled||hit);
++        enabled=false;
++    }else{hit=false;enabled=true;}
++}
++static ggml_status submit(ggml_backend_t b,ggml_cgraph *g){
++    for(int i=0;i<g->n_nodes;i++){
++        auto *o=g->nodes[i];
++        if(o->op!=GGML_OP_MUL_MAT || std::strcmp(o->name,"result_output"))continue;
++        auto *w=o->src[0],*x=o->src[1];
++        GGML_ASSERT(!hit && !std::strcmp(ggml_backend_name(b),"CUDA0") && !std::strcmp(w->name,"output.weight"));
++        GGML_ASSERT(w->ne[0]==5120 && w->ne[1]==V && w->type==GGML_TYPE_Q6_K && w->nb[1]==4200);
++        GGML_ASSERT(x->type==GGML_TYPE_F32 && o->type==GGML_TYPE_F32 && ggml_is_contiguous(x)&&ggml_is_contiguous(o));
++        GGML_ASSERT(ggml_nelements(x)==5120 && ggml_nelements(o)==V && !std::strcmp(x->name,"mtp_shared_head_norm"));
++        hit=true;
++        auto r=split_attention::send(b,g,0,i); if(r!=GGML_STATUS_SUCCESS)return r;
++        v21_exec(b->context,w->data,(float*)x->data,(float*)o->data,dirty?rows:nullptr,false,false);
++        dirty=false;
++        return split_attention::send(b,g,i+1,g->n_nodes);
++    }
++    return ggml_backend_graph_compute_async(b,g);
++}
++}
+diff --git a/ggml/src/split_attention.h b/ggml/src/split_attention.h
+--- a/ggml/src/split_attention.h
++++ b/ggml/src/split_attention.h
+@@ -8,6 +8,8 @@
+ #include <cstdlib>
+ namespace split_attention {
+ static constexpr int fix=4;
++static bool groups17(){return true;}
++static bool audit17(){static bool v=std::getenv("DENSE_V4_STATS")!=nullptr;return v;}
+ static bool body=false;
+ static int pos=-1, batch=0, layer=0;
+ static void begin(ggml_cgraph *g) {
+@@ -19,7 +21,7 @@
+         }
+     }
+     pos=-1;
+-    if(body&&batch<=4){
++    if(body&&batch<=6){
+         for(int i=0;i<g->n_leafs;i++){
+             auto *t=g->leafs[i];
+             if(t->type==GGML_TYPE_I32 && std::strcmp(t->name,"inp_pos")==0 && t->buffer && ggml_backend_buffer_is_host(t->buffer)){
+diff --git a/ggml/src/v4_prefetch.h b/ggml/src/v4_prefetch.h
+--- a/ggml/src/v4_prefetch.h
++++ b/ggml/src/v4_prefetch.h
+@@ -1,3 +1,34 @@
++// Only the target model's actual generation batches may omit FFNs.
++// N=1..5 is *not* sufficient: prompt tails and MTP auxiliaries may have the same shape.
++namespace f22 {
++using u64=unsigned long long;
++static bool generation=false;
++static int expected=0;
++static constexpr u64 mask(){return 0x100a925ULL;}
++extern "C" __declspec(dllexport) void gen22(int width) {
++    GGML_ASSERT(width>=0 && width<=5);
++    expected=width;
++    generation=width!=0;
++}
++struct counts {
++    u64 seen=0, copied=0, absent=0, ran=0, bytes=0, h2d=0, back=0, mac=0, zero=0;
++    u64 gate=0,up=0,down=0;
++    bool active=false;
++    void check(int r){
++        active=generation && split_attention::body;
++        if(active)GGML_ASSERT(r==expected);
++    }
++    bool off(int l)const{return active && ((mask()>>l)&1);}
++    void describe(size_t total,int rows)const {
++        if(!active)return;
++        GGML_ASSERT(total==33 && seen==((1ULL<<33)-1) && absent==mask());
++        GGML_ASSERT(ran==copied && (ran^absent)==seen && !(ran&absent));
++        if(dense_v4::profile())
++        std::fprintf(stderr,"skip22 rows=%d seen=%llu copy=%llu mask=%llu ran=%llu gate=%llu up=%llu down=%llu h2d=%llu d2h=%llu saved=%llu savedMac=%llu zero=%llu\n",rows,seen,copied,absent,ran,gate,up,down,h2d,back,bytes,mac,zero);
++    }
++};
++}
++
+ #pragma once
+ #include <string>
+ // Included in the pinned ggml-backend.cpp before its compute_splits function.
+@@ -5,6 +36,7 @@
+ // window is waited on by ggml's compute stream before it can read that weight.
+ namespace dense_dma_prefetch {
+ 
++inline int limit17(){return 5;}
+ inline bool row4() {static bool value=std::getenv("DENSE_V4_ROW4")!=nullptr;return value;}
+ struct layer_work {
+     int layer, split;
+@@ -28,7 +60,7 @@
+     auto * gpu = sched->backends[0];
+     auto * source = split.inputs[0];
+     if (!source || !source->data || !source->buffer || source->type != GGML_TYPE_F32 || !ggml_is_contiguous(source) ||
+-        (!row4() || source->ne[1]<2 || source->ne[1]>4 || ggml_nrows(source)!=source->ne[1]) && ggml_nrows(source)!=1 || ggml_backend_sched_get_tensor_backend(sched,source) != gpu ||
++        (!row4() || source->ne[1]<2 || source->ne[1]>limit17() || ggml_nrows(source)!=source->ne[1]) && ggml_nrows(source)!=1 || ggml_backend_sched_get_tensor_backend(sched,source) != gpu ||
+         ggml_backend_buffer_get_type(source->buffer) != ggml_backend_get_default_buffer_type(gpu)) {
+         return false;
+     }
+@@ -43,7 +75,7 @@
+     auto * up = activation->src[1];
+     auto valid4=[](ggml_tensor * op) {
+         return row4() && op && op->op==GGML_OP_MUL_MAT && !op->view_src && op->type==GGML_TYPE_F32 &&
+-            ggml_nrows(op)==op->ne[1] && op->ne[1]>=2 && op->ne[1]<=4 && ggml_is_contiguous(op) && dense_hybrid::is_weight(op->src[0]) &&
++            ggml_nrows(op)==op->ne[1] && op->ne[1]>=2 && op->ne[1]<=limit17() && ggml_is_contiguous(op) && dense_hybrid::is_weight(op->src[0]) &&
+             !compact_ffn::find(op->src[0]) && ggml_is_quantized(op->src[0]->type) && ggml_is_contiguous(op->src[0]) &&
+             op->src[1] && op->src[1]->type==GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) && ggml_nrows(op->src[1])==op->ne[1] && op->src[1]->ne[1]==op->ne[1];
+     };
+@@ -107,8 +139,8 @@
+     ggml_context * ctx = nullptr;
+     ggml_tensor * weight = nullptr, * activation = nullptr, * result = nullptr;
+     ggml_cgraph * graph = nullptr;
+-    ggml_cgraph * graph4[5]{};
+-    ggml_tensor * activation4[5]{}, * result4[5]{};
++    ggml_cgraph * graph4[7]{};
++    ggml_tensor * activation4[7]{}, * result4[7]{};
+     ggml_backend_buffer_t buffer = nullptr;
+     ggml_backend_event_t ready = nullptr;
+     size_t bytes = 0;
+@@ -118,7 +150,7 @@
+         if (!ctx) return false;
+         weight = ggml_dup_tensor(ctx,layer.weight);
+         activation = ggml_new_tensor_1d(ctx,GGML_TYPE_F32,layer.source->ne[0]);
+-        if(row4()) for(int r=2;r<=4;++r) {
++        if(row4()) for(int r=2;r<=limit17();++r) {
+             activation4[r]=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,layer.source->ne[0],r);
+             result4[r]=ggml_mul_mat(ctx,weight,activation4[r]);
+             graph4[r]=ggml_new_graph_custom(ctx,16,false);
+@@ -132,7 +164,7 @@
+         return bytes && ready;
+     }
+     bool matches(const layer_work & layer) const {
+-        auto r=layer.source->ne[1]; if (r>=2 && r<=4 && graph4[r])
++        auto r=layer.source->ne[1]; if (r>=2 && r<=limit17() && graph4[r])
+             return ggml_are_same_shape(weight,layer.weight) && weight->type==layer.weight->type &&
+                 ggml_are_same_shape(activation4[r],layer.source) && ggml_are_same_shape(result4[r],layer.up);
+         return ggml_are_same_shape(weight,layer.weight) && weight->type == layer.weight->type &&
+@@ -194,6 +226,13 @@
+ // Lifetime is exactly one invocation of compute_splits. Never speculate into
+ // another token or request. Scratch persists but no queued weight identity does.
+ struct pass {
++    f22::counts z22;
++    bool pack22=false;
++    size_t real22[64]{}, idx22[64]{}, n22=0;
++    void advance22(size_t distance){
++        auto next=idx22[cursor]+distance;
++        if(next<n22)enqueue(real22[next]);
++    }
+     storage * buffers = nullptr;
+     std::vector<layer_work> work;
+     size_t cursor = 0;
+@@ -242,18 +281,31 @@
+         if (!owner->success) return;
+         for (const auto & layer : work) if (!owner->slots[0].matches(layer)) return;
+         buffers = owner;
+-        enqueue(0);
+-        if(ahead && work.size()>1)enqueue(1);
++        z22.check((int)work.front().source->ne[1]);
++        pack22=z22.active && f22::mask();
++        GGML_ASSERT(work.size()<=64);
++        for(size_t j=0;j<work.size();++j){
++            idx22[j]=n22;
++            if(!pack22||!z22.off(work[j].layer))real22[n22++]=j;
++        }
++        if(n22)enqueue(real22[0]);
++        if(ahead && n22>1)enqueue(real22[1]);
+     }
+     // All future reads use immutable, named graph weights from this exact pass.
+     // A slot can be reused only after run() synchronized its previous compute.
+     void enqueue(size_t index) {
+         auto & layer = work[index];
+-        auto & slot = buffers->slots[index%2];
+-        GGML_ASSERT(!queued[index%2]);
++        auto & slot = buffers->slots[idx22[index]%2];
++        GGML_ASSERT(!queued[idx22[index]%2]);
++        if(z22.off(layer.layer)){
++            queued[idx22[index]%2]=layer.weight;
++            return;
++        }
++        z22.copied|=1ULL<<layer.layer;
++        z22.h2d+=ggml_nbytes(layer.weight);
+         GGML_ASSERT(buffers->api.copy(slot.weight->data,layer.weight->data,ggml_nbytes(layer.weight),1,buffers->stream)==0);
+         GGML_ASSERT(buffers->api.record(slot.ready->context,buffers->stream)==0);
+-        queued[index%2] = layer.weight;
++        queued[idx22[index]%2] = layer.weight;
+     }
+     bool run(ggml_backend_sched_t sched,int id,unsigned step) {
+         if (!buffers || cursor == work.size() || work[cursor].split != id) return false;
+@@ -261,8 +313,8 @@
+         auto & split = sched->splits[id];
+         auto * cpu = sched->backends[1];
+         auto * gpu = sched->backends[0];
+-        auto & slot = buffers->slots[cursor%2];
+-        GGML_ASSERT(queued[cursor%2] == layer.weight);
++        auto & slot = buffers->slots[idx22[cursor]%2];
++        if(!(pack22&&z22.off(layer.layer))) GGML_ASSERT(queued[idx22[cursor]%2] == layer.weight);
+         // The earlier lookahead examined the allocated graph itself. Recheck
+         // identity before consuming the window and doing any in-place writes.
+         layer_work now{};
+@@ -271,8 +323,28 @@
+             cursor = work.size();
+             return false;
+         }
++        z22.seen|=1ULL<<layer.layer;
++        if(z22.off(layer.layer)){
++            auto out=split.graph.nodes[3];
++            auto r22=(int)layer.source->ne[1];
++            auto count22=ggml_nbytes(out);
++            GGML_ASSERT(layer.gate->ne[0]==17408 && layer.up->ne[0]==17408 && layer.weight->ne[0]==5120);
++            GGML_ASSERT(out->type==GGML_TYPE_F32 && ggml_is_contiguous(out) && out->ne[0]==5120 && count22==5120*4*r22);
++            // The consumer adds the residual elsewhere. Do not submit any of the four FFN nodes.
++            std::memset(out->data,0,count22);
++            z22.zero+=count22;
++            z22.absent|=1ULL<<layer.layer;
++            z22.bytes+=ggml_nbytes(layer.weight)+ggml_nbytes(layer.gate->src[0])+ggml_nbytes(out->src[0]);
++            z22.mac+=3ULL*5120*17408*r22;
++            if(!pack22){
++                queued[idx22[cursor]%2]=nullptr;
++                advance22(ahead?2:1);
++            }
++            ++cursor;
++            return true;
++        }
+         ggml_backend_event_wait(gpu,slot.ready);
+-        auto r=layer.source->ne[1]; GGML_ASSERT(r>0 && r<=4);const bool multiple=r!=1;
++        auto r=layer.source->ne[1]; GGML_ASSERT(r>0 && r<=limit17());const bool multiple=r!=1;
+         auto * x=multiple?slot.activation4[r]:slot.activation;
+         auto * product=multiple?slot.result4[r]:slot.result;
+         GGML_ASSERT(x && product && ggml_are_same_shape(product,layer.up));
+@@ -280,7 +352,8 @@
+         x->buffer=layer.source->buffer;
+         GGML_ASSERT(ggml_backend_graph_compute_async(gpu,multiple?slot.graph4[r]:slot.graph)==GGML_STATUS_SUCCESS);
+         ggml_backend_tensor_get_async(gpu,product,layer.up->data,0,ggml_nbytes(product));
+-        if (!ahead && cursor + 1 < work.size()) enqueue(cursor + 1);
++        z22.back+=ggml_nbytes(product); z22.up+=ggml_nelements(product);
++        if(!ahead)advance22(1);
+         const int gate_index = split.graph.nodes[0] == layer.gate ? 0 : 1;
+         auto gate_graph = ggml_graph_view(&split.graph,gate_index,gate_index+1);
+         auto tail_graph = ggml_graph_view(&split.graph,2,4);
+@@ -288,15 +361,17 @@
+             dense_hybrid::observation measure(step,id,"CPU","compute",0,layer.gate->name);
+             dense_v4::scope t(dense_v4::PREFIX_GATE);
+             GGML_ASSERT(fuse15::execute(cpu,&gate_graph,int(r)) == GGML_STATUS_SUCCESS);
++            z22.gate+=ggml_nelements(layer.gate);
+         }
+         {dense_v4::scope t(dense_v4::PREFIX_JOIN);ggml_backend_synchronize(gpu);}
+         if(dense_v4::profile())++dense_v4::stats.streamed;
+-        queued[cursor%2]=nullptr;
+-        if(ahead && cursor+2<work.size())enqueue(cursor+2);
++        queued[idx22[cursor]%2]=nullptr;
++        if(ahead)advance22(2);
+         {
+             dense_hybrid::observation measure(step,id,"CPU","compute",0,split.graph.nodes[3]->name);
+             dense_v4::scope t(dense_v4::PREFIX_END);
+             GGML_ASSERT(fuse15::execute(cpu,&tail_graph,int(r)) == GGML_STATUS_SUCCESS);
++            z22.ran|=1ULL<<layer.layer;z22.down+=ggml_nelements(split.graph.nodes[3]);
+         }
+         if (buffers->seen.insert(layer.layer).second) {
+             std::fprintf(stderr,"stream_up layer=%d bytes=%zu method=two-window\n",layer.layer,ggml_nbytes(layer.weight));
+@@ -305,6 +380,7 @@
+         return true;
+     }
+     ~pass() {
++        if(buffers)z22.describe(cursor,(int)work.front().source->ne[1]);
+         // Ordinarily all copies finished by the last FFN GPU join. On an early
+         // return or a changed pattern, drain ahead before graph/weights can retire.
+         if (buffers && (queued[0] || queued[1])) GGML_ASSERT(buffers->api.sync(buffers->stream)==0);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -146,6 +146,7 @@
+     SLOT_STATE_GENERATING,
+ };
+ 
++extern "C" __declspec(dllimport) void gen22(int);
+ struct server_slot; // forward declaration
+ 
+ struct server_batch {
+@@ -4712,7 +4713,10 @@
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+         queue_tasks.yield_to_queue([&]() {
++            GGML_ASSERT(slots.size()==1);
++            gen22(slots[0].state==SLOT_STATE_GENERATING?int(batch.view.size()):0);
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
++            gen22(0);
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
+             }

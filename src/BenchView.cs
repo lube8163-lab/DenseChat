@@ -29,8 +29,8 @@ internal sealed partial class Window {
         // No prompt or generated text enters the visible benchmark summary or chat history.
         Line("›  ",Ui.Mint,labelFont);
         Line("bench",Ink,labelFont);
-        Line("    ctx 2048    in 333    out 192    threads 8\n",Ui.Mid,smallFont);
-        Line("   Qwen3.8 27B   /   Q4_K_M   /   MTP 2   /   F16 KV   /   greedy\n\n",Ui.Low,smallFont);
+        Line("    ctx "+BenchContext+"    in 333    out 192    threads 8\n",Ui.Mid,smallFont);
+        Line("   Qwen3.8 27B   /   Q4_K_M   /   MTP "+(client.Fast?"4":"2")+"   /   F16 KV   /   greedy\n\n",Ui.Low,smallFont);
         if(!bench.rate.HasValue){
             Line("   [ RUN ]   ",Ui.Mint,labelFont);
             Line(bench.phase,Ink,textFont);

@@ -15,7 +15,7 @@ using Map=System.Collections.Generic.Dictionary<string,object>;
 
 namespace DenseChat {
 internal class Sample {
-    public string name, prompt, text="", stop="interrupted";
+    public string mode, prompt, name, text="", stop="interrupted";
     public int input, limit, count, cached, predicted, reused;
     public bool truncated, reuse;
     public List<int> ids=new List<int>();
@@ -33,6 +33,15 @@ internal sealed class Session:IDisposable {
     public static readonly Stopwatch Life=Stopwatch.StartNew();
     public static double Now {get{return Life.Elapsed.TotalMilliseconds;}}
     public bool Audit, Stock;
+    public bool Fast {get;private set;}
+    public int Blocks {get;private set;}=7;
+    public bool Compact {get{return Blocks>7;}}
+    public string Mode {get{return !Fast?"通常":Compact?"高速（実験） CPU分担増 "+Blocks:"高速（実験）";}}
+    public void ChangeMode(bool fast){
+        if(Fast==fast)return;
+        Reset();
+        Blocks=7;Fast=fast;
+    }
     public string LastError="";
     public List<string> Log=new List<string>();
     public List<Map> Boot=new List<Map>();
@@ -102,6 +111,7 @@ internal sealed class Session:IDisposable {
     }
     public void Ensure(string path,int size,Action<string> status,CancellationToken ct){
         if(size!=2048&&size!=8192)throw new ArgumentException("対応する文脈は 2,048 または 8,192 です。");
+        if(Fast&&(Stock||size!=8192))throw new InvalidOperationException("高速（実験）は文脈 8,192 専用です。設定を確認してください。");
         path=Platform.Local(path);
         if(model!=null&&model.Name!=path)Dispose();
         if(server!=null&&!server.HasExited&&ctx==size&&OwnPort(new Uri(host).Port,server.Id))return;
@@ -117,31 +127,41 @@ internal sealed class Session:IDisposable {
         }
         a["checked"]=Now;
         status("RTX 5070 にモデルを配置しています…");
-        var uuid=Platform.SelectGPU();
+        int blocks;
+        var uuid=Platform.SelectGPU(Fast,out blocks);
+        Blocks=blocks;a["mode"]=Mode;a["blocks"]=Blocks;
+        if(Fast){
+            string rank=Path.Combine(Platform.Home,"engine","rank.txt");
+            using(var f=File.OpenRead(rank))
+            using(var sha=new SHA256Cng())
+                if(f.Length!=1625429||Platform.Hex(sha.ComputeHash(f))!="2e008996ec1749c1276d66d24770c1a5e913c7028bee179b2642fe03af82a481")
+                    throw new IOException("高速モードの語彙表が異なります。ZIP を再展開してください。");
+        }
         var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();
         int port=((IPEndPoint)listener.LocalEndpoint).Port;listener.Stop();
         host="http://127.0.0.1:"+port;
         byte[] secret=new byte[32];using(var rng=RandomNumberGenerator.Create())rng.GetBytes(secret);
         key=Platform.Hex(secret);
         string wd=Path.Combine(Platform.Home,Stock?"control":"engine");
-        var start=new ProcessStartInfo(Path.Combine(wd,Stock?"llama-server.exe":"Dense-Engine.exe"),
+        string binaries=Fast?Path.Combine(Platform.Home,"fast"):wd;
+        var start=new ProcessStartInfo(Path.Combine(binaries,Stock?"llama-server.exe":"Dense-Engine.exe"),
             "-m \""+path+"\" --threads-http 2 --host 127.0.0.1 --port "+port+" --offline --no-ui --no-slots --spec-type draft-mtp -c "+size+
             " -np 1 -b 512 -ub 256 -t 8 -tb 8 -fa auto -lm none -ctk f16 -ctv f16 -cram 0 --no-context-shift -fit off --log-verbosity 4 -dev CUDA0 -sm none "+
             (Stock?"-ngl 44":@"-ngl 999 -ot ^blk\.[0-9]+\.ffn_(gate|up|down)\.weight$=CPU")+
-            " --spec-draft-n-max 2 --spec-draft-n-min 1 --spec-draft-p-min 0 --spec-draft-type-k f16 --spec-draft-type-v f16 --spec-draft-sampling greedy"){
+            " --spec-draft-n-max "+(Fast?"4":"2")+" --spec-draft-n-min 1 --spec-draft-p-min 0 --spec-draft-type-k f16 --spec-draft-type-v f16 --spec-draft-sampling greedy"){
             WorkingDirectory=wd,CreateNoWindow=true,UseShellExecute=false,RedirectStandardError=true,RedirectStandardOutput=true,
             StandardErrorEncoding=Encoding.UTF8,StandardOutputEncoding=Encoding.UTF8};
         var env=start.EnvironmentVariables;
         foreach(var k in env.Keys.Cast<string>().ToList())
-            if(new[]{"DENSE_","LLAMA_","GGML_","HF_","CUDA_","OMP_","KMP_"}.Any(prefix=>k.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)))env.Remove(k);
-        env["PATH"]=wd+";"+Environment.SystemDirectory+";"+Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if(new[]{"DENSE_","DENSE15","DENSE16","P17_","D22_","V21","LLAMA_","GGML_","HF_","CUDA_","OMP_","KMP_"}.Any(prefix=>k.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)))env.Remove(k);
+        env["PATH"]=(Fast?binaries+";":"")+wd+";"+Environment.SystemDirectory+";"+Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         env["CUDA_VISIBLE_DEVICES"]=uuid; env["CUDA_DEVICE_ORDER"]="PCI_BUS_ID";env["LLAMA_API_KEY"]=key;
         if(!Stock) {
             env["DENSE_V4_ROW4"]="1";env["DENSE_V4_TAIL"]="split";env["DENSE_STREAM_UP"]="1";
-            env["DENSE_UP_PREFETCH_MIB"]="98";env["DENSE_COMPACT_FFN"]="1";
+            env["DENSE_UP_PREFETCH_MIB"]=Fast?"101":"98";env["DENSE_COMPACT_FFN"]="1";
             env["DENSE_QCPU"]="1";env["DENSE_FUSE"]="2";
             int pivot=size==2048?30:33;
-            env["DENSE_CHANNEL_BLOCKS"]=string.Join(",",Enumerable.Range(0,64).Select(i=>i<pivot?0:i==pivot?(size==2048?24:61):7));
+            env["DENSE_CHANNEL_BLOCKS"]=string.Join(",",Enumerable.Range(0,64).Select(i=>i<pivot?0:i==pivot?(size==2048?24:61):Blocks));
         }
         lock(gate){
             ct.ThrowIfCancellationRequested();
@@ -239,7 +259,7 @@ internal sealed class Session:IDisposable {
     }
     void GenerateCore(Sample s,bool force,Action<Sample> update,CancellationToken ct){
         var a=(System.Collections.ICollection)Call("/tokenize",new{content=s.prompt,add_special=true,parse_special=true})["tokens"];
-        s.input=a.Count;Capacity(a.Count,s.limit,ctx);
+        s.mode=Mode;s.input=a.Count;Capacity(a.Count,s.limit,ctx);
         if(force && s.name=="main"&&s.input!=333)throw new Exception("固定試験の入力 ID 数が不正です。");
         ct.ThrowIfCancellationRequested();
         s.engineMs=Now-s.startMs;
