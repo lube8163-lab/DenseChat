@@ -2,13 +2,13 @@
 
 **[日本語で読む](README.ja.md)** · [Download for Windows x64](https://github.com/lube8163-lab/DenseChat/releases/download/v0.4.0/DenseChat-0.4.0-rtx5070-win-x64.zip) · [SHA-256](https://github.com/lube8163-lab/DenseChat/releases/download/v0.4.0/DenseChat-0.4.0-rtx5070-win-x64.zip.sha256) · [Release notes](https://github.com/lube8163-lab/DenseChat/releases/tag/v0.4.0) · [Build from source](BUILD.md)
 
-Run **Qwen3.8 27B** locally on a desktop **RTX 5070 12 GB** and a compatible CPU. Follow the live token rate, see how long it took to get the first response, and save a performance chart without sharing your chat. The Windows interface is in Japanese. [Button guide](#controls)
+Dense Chat runs **Qwen3.8 27B** locally on Windows 11 with a **desktop RTX 5070 (12 GB)**, 32 GiB of RAM and an AVX-512F CPU. The 16.81 GB model exceeds the card’s VRAM. Our modified llama.cpp engine splits work within a layer between the CPU and GPU. While they compute, it transfers the next set of weights.
 
-**Normal is the default.** This release adds **Fast (experimental)** for the same Q4_K_M model. Fast skips part of the computation. It can change answers, introduce mistakes or repeat text. Speed varies with the prompt, memory pressure and hardware.
+**Normal** starts by default. **Fast (experimental)** uses the same Q4_K_M file and keeps the full chat history. It skips some computation during generation, so answers can change, contain mistakes or repeat. The interface is in Japanese. See the [English guide to the controls](#controls).
 
-![One warm run of the built-in speed test in Fast mode, with extra CPU work](docs/benchmark-speed.png)
+In a [40-response comparison](#40-responses-on-the-research-engine) on the research engine, Normal delivered **20.97 tok/s** and Fast **26.87 tok/s**. The Windows app shows the speed and elapsed time for each reply. In [the Windows app test](#measurements), startup time outweighed the speed gain on the first reply.
 
-[See the benchmark screen](docs/benchmark.png) · One run on the test PC with the CPU+12 placement. The plot shows the recent pace. The large number is the average between the first and last delivered token IDs.
+[How we tested CPU/GPU overlap, multi-token prediction and partial layer skipping (Zenn, Japanese)](https://zenn.dev/lube8163/articles/e9e1cdab6f64da)
 
 ## Get started
 
@@ -41,9 +41,24 @@ Leave **CTX** at **8,192**. Press **高速（実験）** and read the warning. C
 | Chat context | 8,192 or 2,048 | 8,192 only |
 | Free VRAM at engine startup | ≥ 11,060 MiB | ≥ 11,250 MiB |
 
-Fast verifies up to five positions in a pass, processes attention in groups of up to two positions and prefetches the FFNs it runs. For draft predictions it selects 98,304 vocabulary rows using the prompt, confirmed history and a [token ranking](NOTICE.txt). The target still scores the full vocabulary. Input processing keeps all FFNs. Both modes use the same quantized weights, template, F16 KV cache and greedy decoding.
+Both modes use the same quantized weights, prompt template, F16 KV cache and greedy decoding. The engine runs every feed-forward network (FFN) when it reads the prompt and conversation history.
 
-The app chooses how much FFN work to give the CPU at startup. Fast uses the main placement at 11,500 MiB free or more, `CPU+10` at 11,350–11,499 MiB and `CPU+12` at 11,250–11,349 MiB. These numbers are CPU blocks per layer in layers 34–63, indexed from zero. **Every Fast placement skips the same eight FFNs.** Placement can also affect results. If free memory is insufficient, the app reports the requirement. You can switch back to Normal.
+<details>
+<summary>How Fast mode schedules work and uses free VRAM</summary>
+
+In Fast mode, the built-in predictor drafts up to four tokens. The model checks up to five positions together, processes attention in groups of up to two and prefetches weights only for FFNs it will run. The predictor scores 98,304 vocabulary rows selected using the prompt, confirmed history and a [token ranking](NOTICE.txt). The main model still scores the full vocabulary.
+
+The app checks free VRAM when the engine starts. With less space, the CPU processes more 256-column blocks in each of layers 34–63 (zero indexed).
+
+| Free VRAM | Fast mode | Blocks per layer on CPU |
+| --- | --- | ---: |
+| 11,500 MiB or more | Main | 7 |
+| 11,350–11,499 MiB | `CPU+10` | 10 |
+| 11,250–11,349 MiB | `CPU+12` | 12 |
+
+**All three settings skip the same eight FFNs.** The split can still affect output and speed. Below 11,250 MiB the app shows the required memory. You can switch back to Normal.
+
+</details>
 
 ## Controls
 
@@ -81,21 +96,55 @@ You can preselect a file with `DenseChat.exe --model "absolute path to GGUF"`. V
 
 ## Measurements
 
-**Windows ZIP, one run per mode.** Ryzen 7 9850X3D, RTX 5070 12 GB, driver 581.80, 32 GiB RAM, Windows 11, eight CPU threads and one sequence. The built-in speed test warms up, then generates exactly 192 tokens from 333 input tokens. Normal retains its earlier 2,048 benchmark context. Fast uses 8,192. The different contexts and CPU placements matter.
+We used Windows 11, a Ryzen 7 9850X3D, one RTX 5070 12 GB (driver 581.80), 32 GiB RAM, eight CPU threads and one conversation at a time. Rates include thinking. We count confirmed tokens after the first one and divide by the elapsed time from the first to the last token.
+
+### What to expect from the Windows download
+
+In a Japanese chat, we corrected a value and asked for a new total. Both modes answered both turns correctly. We ran each mode once at 8,192 context with an output budget of 2,048. Fast used `CPU+12`.
+
+| Turn | Normal | Fast | Normal time to finish | Fast time to finish |
+| --- | ---: | ---: | ---: | ---: |
+| First message | 24.02 tok/s | 30.03 tok/s | 20.95 s | 25.65 s |
+| Follow-up | 21.46 tok/s | 28.87 tok/s | 4.01 s | 2.72 s |
+
+Fast generated tokens more quickly on both turns. **The first answer took 4.70 s longer** with file verification and engine startup included. The follow-up finished 1.29 s sooner. Output lengths and disk reads varied.
+
+<details>
+<summary>Built-in speed test and screenshots from v0.4.0</summary>
+
+![Fast mode speed test showing 24.75 tok/s for 192 tokens on CPU+12](docs/benchmark-speed.png)
+
+[Full benchmark screen](docs/benchmark.png) · The graph tracks the recent pace. The large number covers the whole generation.
+
+After warm-up, the test generates 192 tokens from a 333-token prompt. Normal uses a 2,048-token context for this test and Fast uses 8,192. Each row is a single run. Context size and work placement differ.
 
 | Mode | Delivered tok/s | First text | Test time | p95 token gap |
 | --- | ---: | ---: | ---: | ---: |
 | Normal | 22.32 | 1.18 s | 9.73 s | 115.50 ms |
 | Fast CPU+12 | 24.75 | 1.08 s | 8.79 s | 118.92 ms |
 
-Test time excludes startup and warm-up. First text can be thinking. The p95 column measures the 95th percentile of gaps between delivered IDs. The faster average still had a slightly longer p95 gap.
+Test time excludes startup and warm-up. First text can be thinking. The p95 column measures the 95th percentile of gaps between delivered tokens. We also checked a 4,462-token input, an English mid-chat mode change, stops during thinking and writing, and a new chat. All Fast checks on the released ZIP used `CPU+12`.
 
-In a separate two-turn Japanese chat (8,192 context, 2,048 output budget), **Normal finished the first answer in 20.95 s and Fast in 25.65 s**, including verification and startup. The follow-up took 4.01 s and 2.72 s respectively. Both got the correction and total right. Output lengths and disk reads varied. The extracted ZIP was also checked with a 4,462-token input, an English mid-chat mode change, stops during thinking and writing, and a new chat. The Fast runs used CPU+12. The other two placements were not benchmarked in this ZIP.
+</details>
+
+### 40 responses on the research engine
+
+We ran 20 two-turn conversations in Japanese and English with the main Fast placement. Each mode kept its own responses in the history. Both had the same 8,192-token context and 2,048-token output budget. We used 28 prompts during development and held back 12 for a separate check.
+
+| Result | Normal | Fast |
+| --- | ---: | ---: |
+| Aggregate generation rate | 20.97 tok/s | **26.87 tok/s** |
+| Median rate per response | 22.33 tok/s | **30.46 tok/s** |
+| Total time to finish, excluding startup | 15 min 10 s | **9 min 28 s** |
+| Tokens generated, including thinking | 18,369 | 14,442 |
+| Responses meeting the task criteria | 38/40 | 39/40 |
+
+Fast exceeded 30 tok/s on 20 of 40 responses. The slower half accounted for 74% of the time spent generating tokens, which pulled the aggregate rate below the median. The **37.6% reduction in total time** also reflects shorter outputs. These results describe this sample and cannot establish accuracy on other tasks.
 
 <details>
-<summary>Earlier research results on the main placement</summary>
+<summary>What happened when we skipped 16 FFNs?</summary>
 
-The research engine used the main Fast placement on the same PC. On 28 regression questions the aggregate rate went from 20.84 to 26.14 tok/s. On 12 questions held out from method selection it went from 21.41 to 29.33 tok/s. Across all 40, total delivered IDs after the first ID of each response divided by total delivery time gave 20.97 and 26.87 tok/s. The task rubric passed 38/40 and 39/40. Combined completion time excluding engine startup fell by 37.6%. Fast also produced fewer tokens. These small samples do not establish general accuracy or a guaranteed speed.
+In a later experiment with more CPU work, skipping 16 FFNs reached 38.23 tok/s on a Japanese calculation and 28.50 tok/s on an English explanation. Each run measured only the first 160 tokens of thinking. A separate run completed the calculation correctly. In an earlier test with a different set of 16 FFNs, the model repeated its reasoning and returned no answer on two of eight prompts. The Windows app offers only the eight-FFN option.
 
 </details>
 
